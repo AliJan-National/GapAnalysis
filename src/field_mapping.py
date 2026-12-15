@@ -13,6 +13,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
         "serial_number",
         "serial_no",
         "serialno",
+        "serialnumber",
         "serial",
         "meter_serial",
         "meter_serial_no",
@@ -31,6 +32,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
         "hcn_code",
         "hcn_no",
         "hcn_number",
+        "ccb_hcn",
         "house_conn_no",
         "house_connection_no",
         "house_connection_number",
@@ -47,6 +49,7 @@ FIELD_ALIASES: dict[str, list[str]] = {
         "parcel_no",
         "parcel_number",
         "parcel",
+        "ccb_parcel_id",
         "property_id",
         "property_no",
         "plot_id",
@@ -54,8 +57,41 @@ FIELD_ALIASES: dict[str, list[str]] = {
         "land_id",
         "cadastral_id",
     ],
+    "Account_ID": [
+        "account_id",
+        "accountid",
+        "account_no",
+        "acct_id",
+        "ccb_account_id",
+        "customer_account",
+    ],
+    "DMA": [
+        "dmaname",
+        "dma_name",
+        "dma",
+        "district_metering_area",
+        "dma_code",
+    ],
+    "DMZ": [
+        "dmzname",
+        "dmz_name",
+        "dmz",
+        "district_metering_zone",
+        "dmz_code",
+    ],
+    "Lifecycle_Status": [
+        "c2m_customer_status",
+        "meter_status",
+        "assetstatus",
+        "asset_status",
+        "water_sa_status",
+        "customer_status",
+        "status",
+    ],
     "X_Coord": [
         "x_utm37n",
+        "xcoordinate",
+        "xcoord",
         "x_coord",
         "x_coordinate",
         "easting",
@@ -67,6 +103,8 @@ FIELD_ALIASES: dict[str, list[str]] = {
     ],
     "Y_Coord": [
         "y_utm37n",
+        "ycoordinate",
+        "ycoord",
         "y_coord",
         "y_coordinate",
         "northing",
@@ -80,15 +118,15 @@ FIELD_ALIASES: dict[str, list[str]] = {
     "Longitude": ["longitude", "lon", "lng", "long", "x_wgs84", "lon_dd"],
     "Group_Field": [
         "district",
-        "dma",
+        "district_name",
+        "branch_name",
+        "area",
+        "area_name",
         "zone",
         "sector",
-        "area",
         "quarter",
         "neighborhood",
-        "branch",
-        "meter_status",
-        "status",
+        "city",
     ],
 }
 
@@ -96,6 +134,10 @@ CORE_SINGLE_FIELDS = [
     "Serial_Number",
     "HCN",
     "Parcel_ID",
+    "Account_ID",
+    "DMA",
+    "DMZ",
+    "Lifecycle_Status",
     "X_Coord",
     "Y_Coord",
     "Latitude",
@@ -111,6 +153,10 @@ class SystemMapping:
     Serial_Number: Optional[str] = None
     HCN: Optional[str] = None
     Parcel_ID: Optional[str] = None
+    Account_ID: Optional[str] = None
+    DMA: Optional[str] = None
+    DMZ: Optional[str] = None
+    Lifecycle_Status: Optional[str] = None
     X_Coord: Optional[str] = None
     Y_Coord: Optional[str] = None
     Latitude: Optional[str] = None
@@ -123,6 +169,10 @@ class SystemMapping:
             "Serial_Number": self.Serial_Number,
             "HCN": self.HCN,
             "Parcel_ID": self.Parcel_ID,
+            "Account_ID": self.Account_ID,
+            "DMA": self.DMA,
+            "DMZ": self.DMZ,
+            "Lifecycle_Status": self.Lifecycle_Status,
             "X_Coord": self.X_Coord,
             "Y_Coord": self.Y_Coord,
             "Latitude": self.Latitude,
@@ -137,6 +187,10 @@ class SystemMapping:
             Serial_Number=data.get("Serial_Number"),
             HCN=data.get("HCN"),
             Parcel_ID=data.get("Parcel_ID"),
+            Account_ID=data.get("Account_ID"),
+            DMA=data.get("DMA"),
+            DMZ=data.get("DMZ"),
+            Lifecycle_Status=data.get("Lifecycle_Status"),
             X_Coord=data.get("X_Coord"),
             Y_Coord=data.get("Y_Coord"),
             Latitude=data.get("Latitude"),
@@ -217,6 +271,10 @@ def filter_mapping_to_columns(
         Serial_Number=mapping.Serial_Number if mapping.Serial_Number in col_set else None,
         HCN=mapping.HCN if mapping.HCN in col_set else None,
         Parcel_ID=mapping.Parcel_ID if mapping.Parcel_ID in col_set else None,
+        Account_ID=mapping.Account_ID if mapping.Account_ID in col_set else None,
+        DMA=mapping.DMA if mapping.DMA in col_set else None,
+        DMZ=mapping.DMZ if mapping.DMZ in col_set else None,
+        Lifecycle_Status=mapping.Lifecycle_Status if mapping.Lifecycle_Status in col_set else None,
         X_Coord=mapping.X_Coord if mapping.X_Coord in col_set else None,
         Y_Coord=mapping.Y_Coord if mapping.Y_Coord in col_set else None,
         Latitude=mapping.Latitude if mapping.Latitude in col_set else None,
@@ -229,7 +287,7 @@ def filter_mapping_to_columns(
 def export_mapping_template(mappings: dict[str, SystemMapping]) -> str:
     """Serialize all systems' mappings to a reusable JSON template string."""
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "systems": {sys_name: m.to_dict() for sys_name, m in mappings.items()},
     }
     return json.dumps(payload, indent=2)

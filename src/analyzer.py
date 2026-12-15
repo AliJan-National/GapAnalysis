@@ -1,4 +1,4 @@
-"""Core 2-way / 3-way Water Meter Reconciliation, Duplicate & Gap Analysis Engine."""
+"""Core 2-way / 3-way Water Meter Reconciliation, Two-Pass Identity, Consensus & Audit Engine."""
 
 from __future__ import annotations
 
@@ -21,6 +21,14 @@ CANONICAL_SYSTEMS = ["GIS", "WMS", "C2M"]
 
 
 @dataclass
+class ReconciliationOptions:
+    """Advanced matching & domain validation toggles."""
+
+    enable_account_chain: bool = True
+    enable_secondary_hcn_parcel_match: bool = True
+
+
+@dataclass
 class ReconciliationResult:
     """Complete, auditable output from a reconciliation run."""
 
@@ -31,8 +39,10 @@ class ReconciliationResult:
     issue_breakdown: pd.DataFrame
     status_breakdown: pd.DataFrame
     pairwise_gaps: dict[str, pd.DataFrame]
+    serial_mismatches: pd.DataFrame
     hcn_mismatches: pd.DataFrame
     parcel_mismatches: pd.DataFrame
+    dma_dmz_mismatches: pd.DataFrame
     duplicates_df: pd.DataFrame
     cardinality_conflicts_df: pd.DataFrame
     data_quality_df: pd.DataFrame
@@ -52,7 +62,6 @@ def _find_duplicates_and_cardinality(
     card_frames: list[pd.DataFrame] = []
 
     if not valid_serial.empty:
-        # 1. Duplicate Serial Numbers
         dup_s_mask = valid_serial["_norm_serial"].duplicated(keep=False)
         if dup_s_mask.any():
             sub = valid_serial.loc[dup_s_mask]
@@ -71,7 +80,6 @@ def _find_duplicates_and_cardinality(
                 )
             )
 
-        # 2. Duplicate HCNs
         valid_hcn = valid_serial.loc[~valid_serial["_hcn_missing"]]
         if not valid_hcn.empty:
             dup_h_mask = valid_hcn["_norm_hcn"].duplicated(keep=False)
@@ -92,7 +100,6 @@ def _find_duplicates_and_cardinality(
                     )
                 )
 
-        # 3. Duplicate Parcel IDs
         valid_parcel = valid_serial.loc[~valid_serial["_parcel_missing"]]
         if not valid_parcel.empty:
             dup_p_mask = valid_parcel["_norm_parcel"].duplicated(keep=False)
@@ -113,7 +120,6 @@ def _find_duplicates_and_cardinality(
                     )
                 )
 
-        # 4. Cardinality: 1 Serial -> Multiple HCNs
         if not valid_hcn.empty:
             s_to_h = valid_hcn.groupby("_norm_serial")["_norm_hcn"].nunique()
             multi_h_keys = s_to_h[s_to_h > 1].index
@@ -130,9 +136,10 @@ def _find_duplicates_and_cardinality(
                 agg["System"] = system_name
                 agg["Conflict_Type"] = "One Serial -> Multiple HCNs"
                 agg = agg.rename(columns={"_norm_serial": "Identifier"})
-                card_frames.append(agg[["System", "Conflict_Type", "Identifier", "Count", "Distinct_Values"]])
+                card_frames.append(
+                    agg[["System", "Conflict_Type", "Identifier", "Count", "Distinct_Values"]]
+                )
 
-        # 5. Cardinality: 1 Serial -> Multiple Parcels
         if not valid_parcel.empty:
             s_to_p = valid_parcel.groupby("_norm_serial")["_norm_parcel"].nunique()
             multi_p_keys = s_to_p[s_to_p > 1].index
@@ -149,9 +156,10 @@ def _find_duplicates_and_cardinality(
                 agg["System"] = system_name
                 agg["Conflict_Type"] = "One Serial -> Multiple Parcel IDs"
                 agg = agg.rename(columns={"_norm_serial": "Identifier"})
-                card_frames.append(agg[["System", "Conflict_Type", "Identifier", "Count", "Distinct_Values"]])
+                card_frames.append(
+                    agg[["System", "Conflict_Type", "Identifier", "Count", "Distinct_Values"]]
+                )
 
-        # 6. Cardinality: 1 HCN -> Multiple Serials
         if not valid_hcn.empty:
             h_to_s = valid_hcn.groupby("_norm_hcn")["_norm_serial"].nunique()
             multi_s_keys = h_to_s[h_to_s > 1].index
@@ -168,7 +176,9 @@ def _find_duplicates_and_cardinality(
                 agg["System"] = system_name
                 agg["Conflict_Type"] = "One HCN -> Multiple Serial Numbers"
                 agg = agg.rename(columns={"_norm_hcn": "Identifier"})
-                card_frames.append(agg[["System", "Conflict_Type", "Identifier", "Count", "Distinct_Values"]])
+                card_frames.append(
+                    agg[["System", "Conflict_Type", "Identifier", "Count", "Distinct_Values"]]
+                )
 
     dup_df = pd.concat(dup_frames, ignore_index=True) if dup_frames else pd.DataFrame()
     card_df = pd.concat(card_frames, ignore_index=True) if card_frames else pd.DataFrame()
@@ -234,6 +244,7 @@ def _collapse_for_outer_join(
     res[f"In_{system_name}"] = True
     res[f"{system_name}_Serial"] = first_rows["_raw_serial"]
     res[f"{system_name}_Trim_Serial"] = first_rows["_trim_serial"]
+    res[f"{system_name}_Norm_Serial"] = first_rows.index.astype(str)
     res[f"{system_name}_HCN"] = first_rows["_raw_hcn"]
     res[f"{system_name}_Trim_HCN"] = first_rows["_trim_hcn"]
     res[f"{system_name}_Norm_HCN"] = first_rows["_norm_hcn"]
@@ -242,6 +253,18 @@ def _collapse_for_outer_join(
     res[f"{system_name}_Trim_Parcel"] = first_rows["_trim_parcel"]
     res[f"{system_name}_Norm_Parcel"] = first_rows["_norm_parcel"]
     res[f"{system_name}_Parcel_Missing"] = first_rows["_parcel_missing"]
+    res[f"{system_name}_Account"] = first_rows["_raw_account"]
+    res[f"{system_name}_Norm_Account"] = first_rows["_norm_account"]
+    res[f"{system_name}_Account_Missing"] = first_rows["_account_missing"]
+    res[f"{system_name}_DMA"] = first_rows["_raw_dma"]
+    res[f"{system_name}_Trim_DMA"] = first_rows["_trim_dma"]
+    res[f"{system_name}_Norm_DMA"] = first_rows["_norm_dma"]
+    res[f"{system_name}_DMA_Missing"] = first_rows["_dma_missing"]
+    res[f"{system_name}_DMZ"] = first_rows["_raw_dmz"]
+    res[f"{system_name}_Trim_DMZ"] = first_rows["_trim_dmz"]
+    res[f"{system_name}_Norm_DMZ"] = first_rows["_norm_dmz"]
+    res[f"{system_name}_DMZ_Missing"] = first_rows["_dmz_missing"]
+    res[f"{system_name}_Lifecycle"] = first_rows["_lifecycle"]
     res[f"{system_name}_Group"] = first_rows["_group_val"]
     res[f"{system_name}_Source_File"] = first_rows["_source_file"]
     res[f"{system_name}_Source_Row"] = first_rows["_source_row"]
@@ -263,20 +286,124 @@ def _collapse_for_outer_join(
     return res.reset_index()
 
 
+def _system_column_list(sys_name: str, extra_fields: list[str]) -> list[str]:
+    cols = [
+        f"In_{sys_name}",
+        f"{sys_name}_Serial",
+        f"{sys_name}_Trim_Serial",
+        f"{sys_name}_Norm_Serial",
+        f"{sys_name}_HCN",
+        f"{sys_name}_Trim_HCN",
+        f"{sys_name}_Norm_HCN",
+        f"{sys_name}_HCN_Missing",
+        f"{sys_name}_Parcel",
+        f"{sys_name}_Trim_Parcel",
+        f"{sys_name}_Norm_Parcel",
+        f"{sys_name}_Parcel_Missing",
+        f"{sys_name}_Account",
+        f"{sys_name}_Norm_Account",
+        f"{sys_name}_Account_Missing",
+        f"{sys_name}_DMA",
+        f"{sys_name}_Trim_DMA",
+        f"{sys_name}_Norm_DMA",
+        f"{sys_name}_DMA_Missing",
+        f"{sys_name}_DMZ",
+        f"{sys_name}_Trim_DMZ",
+        f"{sys_name}_Norm_DMZ",
+        f"{sys_name}_DMZ_Missing",
+        f"{sys_name}_Lifecycle",
+        f"{sys_name}_Group",
+        f"{sys_name}_Source_File",
+        f"{sys_name}_Source_Row",
+        f"{sys_name}_X_UTM37N",
+        f"{sys_name}_Y_UTM37N",
+        f"{sys_name}_Lon",
+        f"{sys_name}_Lat",
+        f"{sys_name}_Dup_Count",
+    ]
+    for extra in extra_fields:
+        cols.extend(
+            [
+                f"{sys_name}_Extra_{extra}_Raw",
+                f"{sys_name}_Extra_{extra}_Norm",
+                f"{sys_name}_Extra_{extra}_Miss",
+            ]
+        )
+    return cols
+
+
+def _merge_unmatched_pairs(
+    master_df: pd.DataFrame,
+    left_mask: pd.Series,
+    right_mask: pd.Series,
+    key_series: pd.Series,
+    active_systems: list[str],
+    extra_fields: list[str],
+    method_label: str,
+) -> pd.DataFrame:
+    """Safely merge 1-to-1 unique complementary rows on a fallback key without false merges."""
+    left_df = master_df.loc[left_mask].copy()
+    right_df = master_df.loc[right_mask].copy()
+    if left_df.empty or right_df.empty:
+        return master_df
+
+    left_keys = key_series.loc[left_df.index]
+    right_keys = key_series.loc[right_df.index]
+
+    # Enforce strict 1-to-1 uniqueness on both sides
+    l_counts = left_keys.value_counts()
+    r_counts = right_keys.value_counts()
+    unique_l = set(l_counts[l_counts == 1].index)
+    unique_r = set(r_counts[r_counts == 1].index)
+    common_keys = sorted(unique_l & unique_r - {""})
+    if not common_keys:
+        return master_df
+
+    l_key_to_idx = {k: idx for idx, k in zip(left_df.index, left_keys) if k in common_keys}
+    r_key_to_idx = {k: idx for idx, k in zip(right_df.index, right_keys) if k in common_keys}
+
+    sys_cols_map = {
+        s: [c for c in _system_column_list(s, extra_fields) if c in master_df.columns]
+        for s in active_systems
+    }
+
+    drop_indices: list[Any] = []
+    for k in common_keys:
+        li = l_key_to_idx[k]
+        ri = r_key_to_idx[k]
+        # Ensure complementary presence (no overlapping system)
+        overlap = any(
+            bool(master_df.at[li, f"In_{s}"]) and bool(master_df.at[ri, f"In_{s}"])
+            for s in active_systems
+        )
+        if overlap:
+            continue
+
+        for s in active_systems:
+            if bool(master_df.at[ri, f"In_{s}"]) and not bool(master_df.at[li, f"In_{s}"]):
+                for col in sys_cols_map[s]:
+                    master_df.at[li, col] = master_df.at[ri, col]
+        master_df.at[li, "Match_Method"] = method_label
+        drop_indices.append(ri)
+
+    if drop_indices:
+        master_df = master_df.drop(index=drop_indices).reset_index(drop=True)
+    return master_df
+
+
 def _compare_attribute_across_systems(
     master_df: pd.DataFrame,
-    active_systems: list[str],
     mapped_systems: list[str],
-    attr_prefix: str,  # "HCN" or "Parcel"
+    attr_prefix: str,  # "Serial", "HCN", "Parcel", "DMA", "DMZ"
 ) -> pd.Series:
     """Vectorized cross-system attribute comparison returning detailed status."""
     n = len(master_df)
     if len(mapped_systems) < 2:
-        return pd.Series(["Not Compared (Single Mapping)"] * n, index=master_df.index, dtype="object")
+        return pd.Series(
+            ["Not Compared (Single Mapping)"] * n, index=master_df.index, dtype="object"
+        )
 
     status = pd.Series(["Single System Only"] * n, index=master_df.index, dtype="object")
-
-    # Count how many systems in mapped_systems actually contain this meter
     present_in_mapped = np.zeros(n, dtype=int)
     non_missing_count = np.zeros(n, dtype=int)
     missing_attr_count = np.zeros(n, dtype=int)
@@ -284,27 +411,28 @@ def _compare_attribute_across_systems(
     norm_cols: list[pd.Series] = []
     trim_cols: list[pd.Series] = []
     raw_cols: list[pd.Series] = []
-    pres_cols: list[pd.Series] = []
 
+    miss_col_suffix = f"_{attr_prefix}_Missing"
     for sys_name in mapped_systems:
         in_sys = master_df[f"In_{sys_name}"].astype(bool)
-        is_miss = master_df[f"{sys_name}_{attr_prefix}_Missing"].astype(bool)
+        if f"{sys_name}{miss_col_suffix}" in master_df.columns:
+            is_miss = master_df[f"{sys_name}{miss_col_suffix}"].astype(bool)
+        else:
+            is_miss = master_df[f"{sys_name}_Norm_{attr_prefix}"].astype(str) == ""
+
         present_in_mapped += in_sys.to_numpy(dtype=int)
         non_missing_count += (in_sys & ~is_miss).to_numpy(dtype=int)
         missing_attr_count += (in_sys & is_miss).to_numpy(dtype=int)
 
-        pres_cols.append(in_sys)
         norm_cols.append(master_df[f"{sys_name}_Norm_{attr_prefix}"].where(in_sys & ~is_miss, ""))
         trim_cols.append(master_df[f"{sys_name}_Trim_{attr_prefix}"].where(in_sys & ~is_miss, ""))
         raw_cols.append(master_df[f"{sys_name}_{attr_prefix}"].where(in_sys & ~is_miss, ""))
 
-    # Stack for vectorized uniqueness check across columns
     norm_arr = np.column_stack([s.to_numpy(dtype=object) for s in norm_cols])
     trim_arr = np.column_stack([s.to_numpy(dtype=object) for s in trim_cols])
     raw_arr = np.column_stack([s.to_numpy(dtype=object) for s in raw_cols])
 
     def _row_has_conflict(arr: np.ndarray) -> np.ndarray:
-        # True where >= 2 non-empty values exist in row and are not all identical
         out = np.zeros(arr.shape[0], dtype=bool)
         for i in range(arr.shape[0]):
             vals = {v for v in arr[i] if v != ""}
@@ -312,7 +440,6 @@ def _compare_attribute_across_systems(
                 out[i] = True
         return out
 
-    # Fast vectorized check for 2 or 3 systems
     multi_present = present_in_mapped >= 2
     norm_conflict = _row_has_conflict(norm_arr)
     trim_conflict = _row_has_conflict(trim_arr)
@@ -331,13 +458,69 @@ def _compare_attribute_across_systems(
     return status
 
 
+def _compute_consensus_fixes(
+    master_df: pd.DataFrame,
+    mapped_systems: list[str],
+    attr_prefix: str,
+    status_col: str,
+) -> pd.Series:
+    """Compute 2-of-3 consensus or missing-fill remediation hints."""
+    n = len(master_df)
+    fixes = pd.Series([""] * n, index=master_df.index, dtype="object")
+    if len(mapped_systems) < 2:
+        return fixes
+
+    needs_fix = master_df[status_col].str.contains("Mismatch|Missing Attribute", na=False)
+    if not needs_fix.any():
+        return fixes
+
+    for idx in master_df.index[needs_fix]:
+        present_vals: dict[str, tuple[str, str]] = {}
+        missing_in: list[str] = []
+        for s in mapped_systems:
+            if not bool(master_df.at[idx, f"In_{s}"]):
+                continue
+            norm_v = str(master_df.at[idx, f"{s}_Norm_{attr_prefix}"])
+            raw_v = str(master_df.at[idx, f"{s}_{attr_prefix}"])
+            if norm_v == "":
+                missing_in.append(s)
+            else:
+                present_vals[s] = (norm_v, raw_v)
+
+        if not present_vals:
+            continue
+
+        # Count votes per normalized value
+        votes: dict[str, list[tuple[str, str]]] = {}
+        for s, (nv, rv) in present_vals.items():
+            votes.setdefault(nv, []).append((s, rv))
+
+        best_norm, supporters = max(votes.items(), key=lambda item: len(item[1]))
+        best_raw = supporters[0][1]
+        supporter_names = "+".join(s for s, _ in supporters)
+
+        if len(supporters) >= 2:
+            outliers = [s for s in present_vals if s not in {x[0] for x in supporters}] + missing_in
+            if outliers:
+                fixes.at[idx] = f"{best_raw} (Update {'/'.join(outliers)} — {supporter_names} agree)"
+        elif len(present_vals) == 1 and missing_in:
+            fixes.at[idx] = f"{best_raw} (Populate missing in {'/'.join(missing_in)})"
+        else:
+            conflict_desc = " vs ".join(f"{s}:{rv}" for s, (_, rv) in present_vals.items())
+            fixes.at[idx] = f"Manual Review ({conflict_desc})"
+
+    return fixes
+
+
 def run_reconciliation(
     raw_dfs: dict[str, pd.DataFrame],
     mappings: dict[str, SystemMapping],
     norm_config: NormalizationConfig,
     spatial_config: SpatialConfig,
+    options: ReconciliationOptions | None = None,
 ) -> ReconciliationResult:
-    """Execute full 2-way or 3-way reconciliation across active systems."""
+    """Execute full 2-way or 3-way reconciliation with optional two-pass matching."""
+    opts = options or ReconciliationOptions()
     active_systems = [s for s in CANONICAL_SYSTEMS if raw_dfs.get(s) is not None]
     if len(active_systems) < 2:
         raise ValueError("At least two active systems are required for reconciliation.")
@@ -374,22 +557,20 @@ def run_reconciliation(
         if not sp_df.empty:
             spatial_qc_list.append(sp_df)
 
-    # Full outer join on Norm_Serial across active systems
-    common_extra_fields: list[str] = []
     extra_sets = [set(mappings[s].Additional_Fields) for s in active_systems]
-    if extra_sets:
-        common_extra_fields = sorted(set.intersection(*extra_sets)) if len(extra_sets) > 1 else []
+    common_extra_fields = sorted(set.intersection(*extra_sets)) if len(extra_sets) > 1 else []
 
     collapsed_frames = [
         _collapse_for_outer_join(std_dfs[s], s, common_extra_fields)
         for s in active_systems
     ]
 
+    # PASS 1: Full outer join on Norm_Serial
     master_df = collapsed_frames[0]
     for nxt in collapsed_frames[1:]:
         master_df = pd.merge(master_df, nxt, on="Norm_Serial", how="outer")
 
-    # Fill presence booleans & missing defaults cleanly
+    # Fill presence & string defaults safely before Pass 2
     for s in CANONICAL_SYSTEMS:
         col = f"In_{s}"
         if s in active_systems:
@@ -398,20 +579,98 @@ def run_reconciliation(
             for txt_col in (
                 f"{s}_Serial",
                 f"{s}_Trim_Serial",
+                f"{s}_Norm_Serial",
                 f"{s}_HCN",
                 f"{s}_Trim_HCN",
                 f"{s}_Norm_HCN",
                 f"{s}_Parcel",
                 f"{s}_Trim_Parcel",
                 f"{s}_Norm_Parcel",
+                f"{s}_Account",
+                f"{s}_Norm_Account",
+                f"{s}_DMA",
+                f"{s}_Trim_DMA",
+                f"{s}_Norm_DMA",
+                f"{s}_DMZ",
+                f"{s}_Trim_DMZ",
+                f"{s}_Norm_DMZ",
+                f"{s}_Lifecycle",
                 f"{s}_Group",
                 f"{s}_Source_File",
             ):
                 master_df[txt_col] = master_df[txt_col].fillna("").astype(str)
-            master_df[f"{s}_HCN_Missing"] = master_df[f"{s}_HCN_Missing"].fillna(True).astype(bool)
-            master_df[f"{s}_Parcel_Missing"] = master_df[f"{s}_Parcel_Missing"].fillna(True).astype(bool)
+            for bool_col in (
+                f"{s}_HCN_Missing",
+                f"{s}_Parcel_Missing",
+                f"{s}_Account_Missing",
+                f"{s}_DMA_Missing",
+                f"{s}_DMZ_Missing",
+            ):
+                master_df[bool_col] = master_df[bool_col].fillna(True).astype(bool)
         else:
             master_df[col] = False
+
+    present_count_p1 = sum(master_df[f"In_{s}"].astype(int) for s in active_systems)
+    master_df["Match_Method"] = np.where(
+        present_count_p1 >= 2, "Serial Number", "Single System Only"
+    )
+
+    # PASS 2A: Account_ID Chain for WMS <-> C2M (when both map Account_ID)
+    if (
+        opts.enable_account_chain
+        and "WMS" in active_systems
+        and "C2M" in active_systems
+        and mappings["WMS"].Account_ID
+        and mappings["C2M"].Account_ID
+    ):
+        left_c2m = master_df["In_C2M"] & (~master_df["In_WMS"])
+        right_wms_only = master_df["In_WMS"] & (~master_df["In_C2M"]) & (
+            ~master_df["In_GIS"] if "GIS" in active_systems else True
+        )
+        acct_key = pd.Series([""] * len(master_df), index=master_df.index, dtype="object")
+        acct_key.loc[left_c2m] = master_df.loc[left_c2m, "C2M_Norm_Account"]
+        acct_key.loc[right_wms_only] = master_df.loc[right_wms_only, "WMS_Norm_Account"]
+        master_df = _merge_unmatched_pairs(
+            master_df,
+            left_c2m,
+            right_wms_only,
+            acct_key,
+            active_systems,
+            common_extra_fields,
+            method_label="Account_ID Chain",
+        )
+
+    # PASS 2B: Secondary HCN + Parcel_ID Fallback (Meter Replacement / SERIAL_MISMATCH_ONLY)
+    if opts.enable_secondary_hcn_parcel_match:
+        # Pair anchor systems cleanly (GIS <-> C2M, then remaining GIS <-> WMS or WMS <-> C2M)
+        pair_order = [("GIS", "C2M"), ("GIS", "WMS"), ("WMS", "C2M")]
+        for s_left, s_right in pair_order:
+            if s_left not in active_systems or s_right not in active_systems:
+                continue
+            if not (mappings[s_left].HCN and mappings[s_left].Parcel_ID and mappings[s_right].HCN and mappings[s_right].Parcel_ID):
+                continue
+
+            l_mask = master_df[f"In_{s_left}"] & (~master_df[f"In_{s_right}"])
+            r_mask = master_df[f"In_{s_right}"] & (~master_df[f"In_{s_left}"])
+
+            hp_key = pd.Series([""] * len(master_df), index=master_df.index, dtype="object")
+            for m, src in ((l_mask, s_left), (r_mask, s_right)):
+                valid_hp = m & (~master_df[f"{src}_HCN_Missing"]) & (~master_df[f"{src}_Parcel_Missing"])
+                hp_key.loc[valid_hp] = (
+                    master_df.loc[valid_hp, f"{src}_Norm_HCN"]
+                    + "||"
+                    + master_df.loc[valid_hp, f"{src}_Norm_Parcel"]
+                )
+
+            master_df = _merge_unmatched_pairs(
+                master_df,
+                l_mask,
+                r_mask,
+                hp_key,
+                active_systems,
+                common_extra_fields,
+                method_label="HCN + Parcel Fallback",
+            )
 
     # Unified display Serial_Number (prefer GIS -> WMS -> C2M raw)
     display_serial = pd.Series([""] * len(master_df), index=master_df.index, dtype="object")
@@ -426,6 +685,13 @@ def run_reconciliation(
         mask = (group_val == "") & (master_df[f"{s}_Group"] != "")
         group_val.loc[mask] = master_df.loc[mask, f"{s}_Group"]
     master_df["Zone_Group"] = group_val.replace("", "Unassigned")
+
+    # Unified Lifecycle Status (prefer C2M -> GIS -> WMS)
+    lc_val = pd.Series([""] * len(master_df), index=master_df.index, dtype="object")
+    for s in [x for x in ("C2M", "GIS", "WMS") if x in active_systems]:
+        mask = (lc_val == "") & (master_df[f"{s}_Lifecycle"] != "")
+        lc_val.loc[mask] = master_df.loc[mask, f"{s}_Lifecycle"]
+    master_df["Lifecycle_Status"] = lc_val.replace("", "Unknown")
 
     # Unified GIS-preferred coordinates for map rendering
     x_map = pd.Series(np.nan, index=master_df.index, dtype="float64")
@@ -489,13 +755,37 @@ def run_reconciliation(
     )
 
     # Attribute comparisons
+    serial_mapped = [s for s in active_systems if mappings[s].Serial_Number]
     hcn_mapped = [s for s in active_systems if mappings[s].HCN]
     parcel_mapped = [s for s in active_systems if mappings[s].Parcel_ID]
+    dma_mapped = [s for s in active_systems if mappings[s].DMA]
+    dmz_mapped = [s for s in active_systems if mappings[s].DMZ]
+
+    master_df["Serial_Status"] = _compare_attribute_across_systems(
+        master_df, serial_mapped, "Serial"
+    )
     master_df["HCN_Status"] = _compare_attribute_across_systems(
-        master_df, active_systems, hcn_mapped, "HCN"
+        master_df, hcn_mapped, "HCN"
     )
     master_df["Parcel_Status"] = _compare_attribute_across_systems(
-        master_df, active_systems, parcel_mapped, "Parcel"
+        master_df, parcel_mapped, "Parcel"
+    )
+    master_df["DMA_Status"] = _compare_attribute_across_systems(
+        master_df, dma_mapped, "DMA"
+    )
+    master_df["DMZ_Status"] = _compare_attribute_across_systems(
+        master_df, dmz_mapped, "DMZ"
+    )
+
+    # 2-of-3 Majority Consensus Suggested Fixes
+    master_df["Suggested_HCN_Fix"] = _compute_consensus_fixes(
+        master_df, hcn_mapped, "HCN", "HCN_Status"
+    )
+    master_df["Suggested_Parcel_Fix"] = _compute_consensus_fixes(
+        master_df, parcel_mapped, "Parcel", "Parcel_Status"
+    )
+    master_df["Suggested_DMA_Fix"] = _compute_consensus_fixes(
+        master_df, dma_mapped, "DMA", "DMA_Status"
     )
 
     # Spatial QC lookup per Norm_Serial
@@ -508,9 +798,7 @@ def run_reconciliation(
     if not spatial_qc_df.empty:
         valid_sp = spatial_qc_df[spatial_qc_df["Norm_Serial"] != ""]
         for norm_s, grp in valid_sp.groupby("Norm_Serial"):
-            tags = [
-                f"{r['System']}: {r['Spatial_Issue']}" for _, r in grp.iterrows()
-            ]
+            tags = [f"{r['System']}: {r['Spatial_Issue']}" for _, r in grp.iterrows()]
             spatial_qc_by_serial[str(norm_s)] = tags
 
     # Build multi-label Issues_List & Overall_Status per unique meter
@@ -522,9 +810,13 @@ def run_reconciliation(
     norm_serials = master_df["Norm_Serial"].tolist()
     in_flags = {s: master_df[f"In_{s}"].tolist() for s in active_systems}
     dup_flags = {s: master_df[f"{s}_Dup_Count"].tolist() for s in active_systems}
+    serial_statuses = master_df["Serial_Status"].tolist()
     hcn_statuses = master_df["HCN_Status"].tolist()
     parcel_statuses = master_df["Parcel_Status"].tolist()
+    dma_statuses = master_df["DMA_Status"].tolist()
+    dmz_statuses = master_df["DMZ_Status"].tolist()
     coord_statuses = master_df["Coord_Diff_Status"].tolist()
+    match_methods = master_df["Match_Method"].tolist()
 
     for i in range(n_rows):
         tags: list[str] = []
@@ -534,18 +826,39 @@ def run_reconciliation(
                 missing_sys.append(s)
                 tags.append(f"Missing in {s}")
 
+        ss = serial_statuses[i]
         hs = hcn_statuses[i]
         ps = parcel_statuses[i]
+        ds = dma_statuses[i]
+        zs = dmz_statuses[i]
+
+        has_serial_mismatch = "Mismatch" in ss
         has_hcn_mismatch = "Mismatch" in hs
         has_parcel_mismatch = "Mismatch" in ps
+        has_dma_mismatch = "Mismatch" in ds
+        has_dmz_mismatch = "Mismatch" in zs
+
         has_hcn_missing = "Missing" in hs and hs != "Single System Only"
         has_parcel_missing = "Missing" in ps and ps != "Single System Only"
-        has_fmt_diff = ("Formatting" in hs) or ("Whitespace" in hs) or ("Formatting" in ps) or ("Whitespace" in ps)
+        has_fmt_diff = (
+            ("Formatting" in ss)
+            or ("Whitespace" in ss)
+            or ("Formatting" in hs)
+            or ("Whitespace" in hs)
+            or ("Formatting" in ps)
+            or ("Whitespace" in ps)
+        )
 
+        if has_serial_mismatch:
+            tags.append(f"Serial Number Mismatch ({match_methods[i]})")
         if has_hcn_mismatch:
             tags.append("HCN Mismatch")
         if has_parcel_mismatch:
             tags.append("Parcel ID Mismatch")
+        if has_dma_mismatch:
+            tags.append("DMA Mismatch")
+        if has_dmz_mismatch:
+            tags.append("DMZ Mismatch")
         if has_hcn_missing:
             tags.append("Missing HCN")
         if has_parcel_missing:
@@ -571,32 +884,33 @@ def run_reconciliation(
             has_coord_issue = True
             tags.extend(sp_tags)
 
-        # Deduplicate while preserving order
         unique_tags = list(dict.fromkeys(tags))
         issues_lists.append("; ".join(unique_tags) if unique_tags else "None")
         issue_counts.append(len(unique_tags))
 
-        # Intelligent Overall_Status classification
         if not unique_tags:
             overall_statuses.append("Fully Matched")
         else:
-            # Count distinct high-level issue dimensions
             dimensions: list[str] = []
             if len(missing_sys) >= 2:
                 dimensions.append("MissingMultiple")
             elif len(missing_sys) == 1:
                 dimensions.append(f"Missing_{missing_sys[0]}")
+            if has_serial_mismatch:
+                dimensions.append("Serial_Mismatch")
             if has_hcn_mismatch:
                 dimensions.append("HCN_Mismatch")
             if has_parcel_mismatch:
                 dimensions.append("Parcel_Mismatch")
+            if has_dma_mismatch or has_dmz_mismatch:
+                dimensions.append("DMA_DMZ_Mismatch")
             if has_dup:
                 dimensions.append("Duplicate")
             if has_coord_issue:
                 dimensions.append("Spatial")
             if has_hcn_missing or has_parcel_missing:
                 dimensions.append("MissingAttr")
-            if has_fmt_diff and not (has_hcn_mismatch or has_parcel_mismatch):
+            if has_fmt_diff and not (has_serial_mismatch or has_hcn_mismatch or has_parcel_mismatch):
                 dimensions.append("Formatting")
 
             if len(dimensions) == 1:
@@ -605,12 +919,19 @@ def run_reconciliation(
                     overall_statuses.append("Missing in Multiple Systems")
                 elif d0.startswith("Missing_"):
                     overall_statuses.append(f"Missing in {d0.split('_')[1]}")
+                elif d0 == "Serial_Mismatch":
+                    overall_statuses.append("Serial Mismatch Only (Meter Replacement)")
                 elif d0 == "HCN_Mismatch":
                     overall_statuses.append("HCN Mismatch")
                 elif d0 == "Parcel_Mismatch":
                     overall_statuses.append("Parcel ID Mismatch")
+                elif d0 == "DMA_DMZ_Mismatch":
+                    overall_statuses.append("DMA / DMZ Mismatch")
                 elif d0 == "Duplicate":
-                    overall_statuses.append("Duplicate Serial Number")
+                    if not missing_sys and not has_serial_mismatch and not has_hcn_mismatch and not has_parcel_mismatch:
+                        overall_statuses.append("Contested Full Match (Duplicate in Source)")
+                    else:
+                        overall_statuses.append("Duplicate Serial Number")
                 elif d0 == "Spatial":
                     overall_statuses.append("Coordinate Discrepancy")
                 elif d0 == "MissingAttr":
@@ -628,7 +949,23 @@ def run_reconciliation(
     master_df["Issue_Count"] = issue_counts
     master_df["Overall_Status"] = overall_statuses
 
-    # Combine spatial discrepancies (per-system QC + cross-system distance alerts)
+    # Lifecycle Priority Tier
+    priority_tiers: list[str] = []
+    lc_list = master_df["Lifecycle_Status"].tolist()
+    for i, st_val in enumerate(overall_statuses):
+        if st_val == "Fully Matched":
+            priority_tiers.append("Matched")
+        else:
+            lc_low = lc_list[i].lower()
+            if "active" in lc_low and "in" not in lc_low:
+                priority_tiers.append("High (Active Meter)")
+            elif lc_low not in ("", "unknown"):
+                priority_tiers.append("Low (Inactive / Other)")
+            else:
+                priority_tiers.append("Standard")
+    master_df["Priority_Tier"] = priority_tiers
+
+    # Spatial discrepancy consolidation
     if cross_spatial_ok:
         dist_alerts = master_df[
             master_df["Coord_Diff_Status"].isin(["Warning", "Requires Investigation"])
@@ -674,25 +1011,25 @@ def run_reconciliation(
             mask = master_df[f"In_{present_sys}"] & (~master_df[f"In_{absent_sys}"])
             pairwise_gaps[key] = master_df.loc[mask].copy()
 
+    serial_mismatches = master_df[
+        master_df["Serial_Status"].str.contains("Mismatch", na=False)
+    ].copy()
     hcn_mismatches = master_df[
         master_df["HCN_Status"].str.contains("Mismatch", na=False)
     ].copy()
     parcel_mismatches = master_df[
         master_df["Parcel_Status"].str.contains("Mismatch", na=False)
     ].copy()
+    dma_dmz_mismatches = master_df[
+        master_df["DMA_Status"].str.contains("Mismatch", na=False)
+        | master_df["DMZ_Status"].str.contains("Mismatch", na=False)
+    ].copy()
     multiple_issues_df = master_df[master_df["Issue_Count"] >= 2].copy()
 
-    duplicates_df = (
-        pd.concat(dup_list, ignore_index=True) if dup_list else pd.DataFrame()
-    )
-    cardinality_conflicts_df = (
-        pd.concat(card_list, ignore_index=True) if card_list else pd.DataFrame()
-    )
-    data_quality_df = (
-        pd.concat(dq_list, ignore_index=True) if dq_list else pd.DataFrame()
-    )
+    duplicates_df = pd.concat(dup_list, ignore_index=True) if dup_list else pd.DataFrame()
+    cardinality_conflicts_df = pd.concat(card_list, ignore_index=True) if card_list else pd.DataFrame()
+    data_quality_df = pd.concat(dq_list, ignore_index=True) if dq_list else pd.DataFrame()
 
-    # Breakdown tables for dashboard / Excel / PDF
     presence_breakdown = (
         master_df["Presence_Combo"]
         .value_counts()
@@ -706,7 +1043,6 @@ def run_reconciliation(
         .reset_index(name="Unique_Meters")
     )
 
-    # Issue occurrence counts (explicitly represents issue occurrences, not unique meters)
     exploded_issues = (
         master_df.loc[master_df["Issues_List"] != "None", "Issues_List"]
         .str.split("; ")
@@ -748,8 +1084,19 @@ def run_reconciliation(
         "missing_in_gis": int((~master_df["In_GIS"]).sum()) if "GIS" in active_systems else 0,
         "missing_in_wms": int((~master_df["In_WMS"]).sum()) if "WMS" in active_systems else 0,
         "missing_in_c2m": int((~master_df["In_C2M"]).sum()) if "C2M" in active_systems else 0,
+        "serial_mismatches": int(len(serial_mismatches)),
         "hcn_mismatches": int(len(hcn_mismatches)),
         "parcel_mismatches": int(len(parcel_mismatches)),
+        "dma_dmz_mismatches": int(len(dma_dmz_mismatches)),
+        "contested_full_matches": int(
+            (master_df["Overall_Status"] == "Contested Full Match (Duplicate in Source)").sum()
+        ),
+        "secondary_matched_count": int(
+            master_df["Match_Method"].isin(["HCN + Parcel Fallback", "Account_ID Chain"]).sum()
+        ),
+        "high_priority_active_gaps": int(
+            (master_df["Priority_Tier"] == "High (Active Meter)").sum()
+        ),
         "duplicate_serial_rows": dup_serial_rows,
         "blank_serial_rows": blank_serial_rows,
         "spatial_discrepancy_rows": int(len(spatial_discrepancies_df)),
@@ -764,8 +1111,10 @@ def run_reconciliation(
         issue_breakdown=issue_breakdown,
         status_breakdown=status_breakdown,
         pairwise_gaps=pairwise_gaps,
+        serial_mismatches=serial_mismatches,
         hcn_mismatches=hcn_mismatches,
         parcel_mismatches=parcel_mismatches,
+        dma_dmz_mismatches=dma_dmz_mismatches,
         duplicates_df=duplicates_df,
         cardinality_conflicts_df=cardinality_conflicts_df,
         data_quality_df=data_quality_df,

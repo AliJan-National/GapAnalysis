@@ -43,7 +43,6 @@ def normalize_id_series(
     All operations are vectorized for high throughput (300k+ records).
     """
     raw = series.where(series.notna(), "").astype(str)
-    # Collapse pandas string artifacts like 'None' / 'nan' only if literal NA-like
     trimmed = raw.str.strip()
     lower_trimmed = trimmed.str.lower()
     is_missing = lower_trimmed.isin(PLACEHOLDER_STRINGS)
@@ -58,11 +57,31 @@ def normalize_id_series(
         norm = norm.str.upper()
 
     if config.strip_leading_zeros:
-        # Strip leading zeros while keeping at least one '0' if entire string is zeros
         norm = norm.str.replace(r"^0+(?=.)", "", regex=True)
 
     norm = norm.where(~is_missing, "")
     return raw, trimmed, norm, is_missing
+
+
+def _attach_normalized_field(
+    out: pd.DataFrame,
+    df: pd.DataFrame,
+    source_col: str | None,
+    prefix: str,
+    config: NormalizationConfig,
+) -> None:
+    n = len(df)
+    if source_col and source_col in df.columns:
+        raw_v, trim_v, norm_v, miss_v = normalize_id_series(df[source_col], config)
+    else:
+        empty = pd.Series([""] * n, index=df.index, dtype="object")
+        raw_v, trim_v, norm_v = empty, empty, empty
+        miss_v = pd.Series([True] * n, index=df.index, dtype="bool")
+
+    out[f"_raw_{prefix}"] = raw_v
+    out[f"_trim_{prefix}"] = trim_v
+    out[f"_norm_{prefix}"] = norm_v
+    out[f"_{prefix}_missing"] = miss_v
 
 
 def prepare_system_dataframe(
@@ -75,60 +94,20 @@ def prepare_system_dataframe(
     out = pd.DataFrame(index=df.index)
     n = len(df)
 
-    # Serial Number (required)
-    if mapping.Serial_Number and mapping.Serial_Number in df.columns:
-        raw_s, trim_s, norm_s, miss_s = normalize_id_series(
-            df[mapping.Serial_Number], config
-        )
+    _attach_normalized_field(out, df, mapping.Serial_Number, "serial", config)
+    _attach_normalized_field(out, df, mapping.HCN, "hcn", config)
+    _attach_normalized_field(out, df, mapping.Parcel_ID, "parcel", config)
+    _attach_normalized_field(out, df, mapping.Account_ID, "account", config)
+    _attach_normalized_field(out, df, mapping.DMA, "dma", config)
+    _attach_normalized_field(out, df, mapping.DMZ, "dmz", config)
+
+    # Lifecycle status (Active / Inactive / Disconnected / etc.)
+    if mapping.Lifecycle_Status and mapping.Lifecycle_Status in df.columns:
+        lc_raw = df[mapping.Lifecycle_Status].fillna("").astype(str).str.strip()
+        lc_missing = lc_raw.str.lower().isin(PLACEHOLDER_STRINGS)
+        out["_lifecycle"] = lc_raw.where(~lc_missing, "")
     else:
-        empty = pd.Series([""] * n, index=df.index, dtype="object")
-        raw_s, trim_s, norm_s, miss_s = (
-            empty,
-            empty,
-            empty,
-            pd.Series([True] * n, index=df.index, dtype="bool"),
-        )
-
-    out["_raw_serial"] = raw_s
-    out["_trim_serial"] = trim_s
-    out["_norm_serial"] = norm_s
-    out["_serial_missing"] = miss_s
-
-    # HCN (optional)
-    if mapping.HCN and mapping.HCN in df.columns:
-        raw_h, trim_h, norm_h, miss_h = normalize_id_series(df[mapping.HCN], config)
-    else:
-        empty = pd.Series([""] * n, index=df.index, dtype="object")
-        raw_h, trim_h, norm_h, miss_h = (
-            empty,
-            empty,
-            empty,
-            pd.Series([True] * n, index=df.index, dtype="bool"),
-        )
-
-    out["_raw_hcn"] = raw_h
-    out["_trim_hcn"] = trim_h
-    out["_norm_hcn"] = norm_h
-    out["_hcn_missing"] = miss_h
-
-    # Parcel ID (optional)
-    if mapping.Parcel_ID and mapping.Parcel_ID in df.columns:
-        raw_p, trim_p, norm_p, miss_p = normalize_id_series(
-            df[mapping.Parcel_ID], config
-        )
-    else:
-        empty = pd.Series([""] * n, index=df.index, dtype="object")
-        raw_p, trim_p, norm_p, miss_p = (
-            empty,
-            empty,
-            empty,
-            pd.Series([True] * n, index=df.index, dtype="bool"),
-        )
-
-    out["_raw_parcel"] = raw_p
-    out["_trim_parcel"] = trim_p
-    out["_norm_parcel"] = norm_p
-    out["_parcel_missing"] = miss_p
+        out["_lifecycle"] = ""
 
     # Optional grouping field
     if mapping.Group_Field and mapping.Group_Field in df.columns:

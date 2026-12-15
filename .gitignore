@@ -17,10 +17,11 @@ env/
 .DS_Store
 Thumbs.db
 
-# App temp / test artifacts
+# App temp / test artifacts & local data exports
 .pytest_cache/
 .coverage
 htmlcov/
 tmp/
 *.log
 *.gdb/
+COMP*.xlsx

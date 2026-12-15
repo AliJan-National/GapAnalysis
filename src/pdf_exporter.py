@@ -233,8 +233,11 @@ def generate_pdf_report(
         ["Missing in GIS", f"{k['missing_in_gis']:,}", f"{(k['missing_in_gis']/total_u)*100:.2f}%"],
         ["Missing in WMS", f"{k['missing_in_wms']:,}", f"{(k['missing_in_wms']/total_u)*100:.2f}%"],
         ["Missing in C2M", f"{k['missing_in_c2m']:,}", f"{(k['missing_in_c2m']/total_u)*100:.2f}%"],
+        ["Serial Mismatches (Replacements)", f"{k.get('serial_mismatches', 0):,}", "Matched via HCN+Parcel / Account"],
         ["HCN Mismatches", f"{k['hcn_mismatches']:,}", f"{(k['hcn_mismatches']/total_u)*100:.2f}%"],
         ["Parcel ID Mismatches", f"{k['parcel_mismatches']:,}", f"{(k['parcel_mismatches']/total_u)*100:.2f}%"],
+        ["DMA / DMZ Mismatches", f"{k.get('dma_dmz_mismatches', 0):,}", "Network zone disagreement"],
+        ["High Priority Active Gaps", f"{k.get('high_priority_active_gaps', 0):,}", "Active lifecycle meters with gaps"],
         ["Duplicate Serial Rows", f"{k['duplicate_serial_rows']:,}", "Conflicting source rows"],
         ["Blank / Missing Serial Rows", f"{k['blank_serial_rows']:,}", "Isolated in Data Quality"],
         ["Spatial Discrepancy Rows", f"{k['spatial_discrepancy_rows']:,}", "Geometry / bounds / distance"],
@@ -261,15 +264,25 @@ def generate_pdf_report(
             pair_rows.append([g_key.replace("_", " "), f"{len(g_df):,}"])
         story.append(_styled_table(pair_rows, col_widths=[11.0 * cm, 6.5 * cm], header_bg=ACCENT_HEX))
 
-    story.append(Paragraph("3. Attribute Mismatches (HCN & Parcel ID)", h2_style))
+    story.append(Paragraph("3. Attribute & Identity Mismatches (Serial, HCN, Parcel, DMA)", h2_style))
     story.append(
         Paragraph(
-            f"Detected <b>{k['hcn_mismatches']:,}</b> genuine HCN mismatches and "
-            f"<b>{k['parcel_mismatches']:,}</b> genuine Parcel ID mismatches across matched Serial Numbers "
-            "(excluding formatting-only differences and missing attributes).",
+            f"Detected <b>{k.get('serial_mismatches', 0):,}</b> secondary-matched Serial mismatches (meter replacement candidates), "
+            f"<b>{k['hcn_mismatches']:,}</b> genuine HCN mismatches, <b>{k['parcel_mismatches']:,}</b> genuine Parcel ID mismatches, and "
+            f"<b>{k.get('dma_dmz_mismatches', 0):,}</b> DMA/DMZ mismatches.",
             body_style,
         )
     )
+    if not result.serial_mismatches.empty:
+        story.append(Spacer(1, 0.2 * cm))
+        story.append(Paragraph("<b>Sample Serial Mismatches / Meter Replacements (Top 6):</b>", body_style))
+        story.append(
+            _df_to_sample_table(
+                result.serial_mismatches,
+                ["GIS_Serial", "WMS_Serial", "C2M_Serial", "GIS_HCN", "Match_Method"],
+                max_rows=6,
+            )
+        )
     if not result.hcn_mismatches.empty:
         story.append(Spacer(1, 0.2 * cm))
         story.append(Paragraph("<b>Sample HCN Mismatches (Top 6):</b>", body_style))

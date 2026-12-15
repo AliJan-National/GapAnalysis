@@ -41,6 +41,8 @@ def test_end_to_end_sample_excel_and_pdf_exports():
     assert "13_Duplicate_Records" in sheet_names
     assert "14_Data_Quality_Issues" in sheet_names
     assert "15_Spatial_Discrepancies" in sheet_names
+    assert "17_Serial_Mismatches" in sheet_names
+    assert "18_DMA_DMZ_Mismatches" in sheet_names
     assert len(wb["03_Master_Pivot_Data"].tables) == 1
 
     pdf_bytes = generate_pdf_report(

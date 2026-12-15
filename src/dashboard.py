@@ -27,13 +27,16 @@ from src.pivot_engine import (
 
 STATUS_COLORS = {
     "Fully Matched": "#1E8449",
+    "Contested Full Match (Duplicate in Source)": "#117A65",
     "Missing in C2M": "#C0392B",
     "Missing in WMS": "#E74C3C",
     "Missing in GIS": "#922B21",
     "Missing in Multiple Systems": "#7B241C",
+    "Serial Mismatch Only (Meter Replacement)": "#D35400",
     "HCN Mismatch": "#D68910",
     "Parcel ID Mismatch": "#E67E22",
     "HCN and Parcel ID Mismatch": "#B9770E",
+    "DMA / DMZ Mismatch": "#2874A6",
     "Coordinate Discrepancy": "#8E44AD",
     "Duplicate Serial Number": "#2E86C1",
     "Missing Attribute": "#7F8C8D",
@@ -98,7 +101,7 @@ def render_filter_bar(result: ReconciliationResult) -> pd.DataFrame:
                 key="flt_search",
             ).strip()
 
-        c5, c6 = st.columns([1.5, 3.5])
+        c5, c6, c7 = st.columns([1.4, 1.4, 2.2])
         with c5:
             zones = sorted(df["Zone_Group"].unique().tolist())
             sel_zones = st.multiselect(
@@ -108,6 +111,24 @@ def render_filter_bar(result: ReconciliationResult) -> pd.DataFrame:
                 placeholder="All zones",
                 key="flt_zones",
             )
+        with c6:
+            methods = sorted(df["Match_Method"].unique().tolist()) if "Match_Method" in df.columns else []
+            sel_methods = st.multiselect(
+                "Match Method",
+                options=methods,
+                default=[],
+                placeholder="All match methods",
+                key="flt_methods",
+            )
+        with c7:
+            priorities = sorted(df["Priority_Tier"].unique().tolist()) if "Priority_Tier" in df.columns else []
+            sel_priorities = st.multiselect(
+                "Priority Tier (Lifecycle)",
+                options=priorities,
+                default=[],
+                placeholder="All priorities",
+                key="flt_priorities",
+            )
 
     mask = pd.Series(True, index=df.index)
     if sel_statuses:
@@ -116,6 +137,10 @@ def render_filter_bar(result: ReconciliationResult) -> pd.DataFrame:
         mask &= df["Presence_Combo"].isin(sel_pres)
     if sel_zones:
         mask &= df["Zone_Group"].isin(sel_zones)
+    if sel_methods and "Match_Method" in df.columns:
+        mask &= df["Match_Method"].isin(sel_methods)
+    if sel_priorities and "Priority_Tier" in df.columns:
+        mask &= df["Priority_Tier"].isin(sel_priorities)
     if sel_issue != "All":
         mask &= df["Issues_List"].str.contains(sel_issue, regex=False, na=False)
     if search_q:
@@ -204,19 +229,21 @@ def render_executive_overview(
     miss_gis = int((~filtered_df["In_GIS"]).sum()) if "GIS" in result.active_systems else 0
     miss_wms = int((~filtered_df["In_WMS"]).sum()) if "WMS" in result.active_systems else 0
     miss_c2m = int((~filtered_df["In_C2M"]).sum()) if "C2M" in result.active_systems else 0
+    ser_mm = int(filtered_df["Serial_Status"].str.contains("Mismatch", na=False).sum()) if "Serial_Status" in filtered_df.columns else 0
     hcn_mm = int(filtered_df["HCN_Status"].str.contains("Mismatch", na=False).sum())
     parcel_mm = int(filtered_df["Parcel_Status"].str.contains("Mismatch", na=False).sum())
+    dma_mm = int((filtered_df["DMA_Status"].str.contains("Mismatch", na=False) | filtered_df["DMZ_Status"].str.contains("Mismatch", na=False)).sum()) if "DMA_Status" in filtered_df.columns else 0
 
     _kpi_card(r2[0], "Missing in GIS", f"{miss_gis:,}", "Absent from GIS", "#C0392B")
     _kpi_card(r2[1], "Missing in WMS", f"{miss_wms:,}", "Absent from WMS", "#C0392B")
     _kpi_card(r2[2], "Missing in C2M", f"{miss_c2m:,}", "Absent from C2M", "#C0392B")
-    _kpi_card(r2[3], "HCN Mismatches", f"{hcn_mm:,}", "Genuine conflicts", "#D68910")
-    _kpi_card(r2[4], "Parcel Mismatches", f"{parcel_mm:,}", "Genuine conflicts", "#D68910")
+    _kpi_card(r2[3], "Serial Mismatches", f"{ser_mm:,}", "Meter replacements (HCN+Parcel)", "#D35400")
+    _kpi_card(r2[4], "HCN / Parcel Mismatches", f"{hcn_mm:,} / {parcel_mm:,}", f"DMA/DMZ mismatches: {dma_mm:,}", "#D68910")
     _kpi_card(
         r2[5],
-        "Duplicate Serial Rows",
+        "Duplicate / Active Gaps",
         f"{k['duplicate_serial_rows']:,}",
-        f"Blank serials: {k['blank_serial_rows']:,}",
+        f"Active priority gaps: {k.get('high_priority_active_gaps', 0):,}",
         "#64748B",
     )
 
@@ -385,8 +412,10 @@ def render_gap_explorer(
             gap_map[label] = result.pairwise_gaps[key]
 
     extra_views = [
+        ("Serial Mismatches (Meter Replacements)", result.serial_mismatches),
         ("HCN Mismatches", result.hcn_mismatches),
         ("Parcel ID Mismatches", result.parcel_mismatches),
+        ("DMA / DMZ Mismatches", result.dma_dmz_mismatches),
         ("Multiple Issues", result.multiple_issues_df),
         ("Duplicate Records (Source Rows)", result.duplicates_df),
         ("1-to-Many Cardinality Conflicts", result.cardinality_conflicts_df),
@@ -407,17 +436,26 @@ def render_gap_explorer(
         c
         for c in [
             "Serial_Number",
+            "Match_Method",
+            "Priority_Tier",
             "In_GIS",
             "In_WMS",
             "In_C2M",
+            "GIS_Serial",
+            "WMS_Serial",
+            "C2M_Serial",
             "GIS_HCN",
             "WMS_HCN",
             "C2M_HCN",
-            "HCN_Status",
+            "Suggested_HCN_Fix",
             "GIS_Parcel",
             "WMS_Parcel",
             "C2M_Parcel",
-            "Parcel_Status",
+            "Suggested_Parcel_Fix",
+            "GIS_DMA",
+            "WMS_DMA",
+            "C2M_DMA",
+            "Suggested_DMA_Fix",
             "Zone_Group",
             "Overall_Status",
             "Issues_List",
@@ -452,14 +490,23 @@ def render_gap_explorer(
         def _highlight_conflicts(row: pd.Series) -> list[str]:
             styles = [""] * len(row)
             col_idx = {c: i for i, c in enumerate(row.index)}
-            if "HCN_Status" in col_idx and "Mismatch" in str(row.get("HCN_Status", "")):
-                for hc in ("GIS_HCN", "WMS_HCN", "C2M_HCN", "HCN_Status"):
+            overall_str = str(row.get("Overall_Status", ""))
+            if "Serial Mismatch" in overall_str:
+                for sc in ("GIS_Serial", "WMS_Serial", "C2M_Serial"):
+                    if sc in col_idx:
+                        styles[col_idx[sc]] = "background-color: #FDEBD0; color: #7E5109;"
+            if row.get("Suggested_HCN_Fix", ""):
+                for hc in ("GIS_HCN", "WMS_HCN", "C2M_HCN", "Suggested_HCN_Fix"):
                     if hc in col_idx:
                         styles[col_idx[hc]] = "background-color: #FADBD8; color: #78281F;"
-            if "Parcel_Status" in col_idx and "Mismatch" in str(row.get("Parcel_Status", "")):
-                for pc in ("GIS_Parcel", "WMS_Parcel", "C2M_Parcel", "Parcel_Status"):
+            if row.get("Suggested_Parcel_Fix", ""):
+                for pc in ("GIS_Parcel", "WMS_Parcel", "C2M_Parcel", "Suggested_Parcel_Fix"):
                     if pc in col_idx:
                         styles[col_idx[pc]] = "background-color: #FCF3CF; color: #7D6608;"
+            if row.get("Suggested_DMA_Fix", ""):
+                for dc in ("GIS_DMA", "WMS_DMA", "C2M_DMA", "Suggested_DMA_Fix"):
+                    if dc in col_idx:
+                        styles[col_idx[dc]] = "background-color: #D6EAF8; color: #1B4F72;"
             return styles
 
         try:
@@ -482,9 +529,21 @@ def render_gap_explorer(
             rec = filtered_df[filtered_df["Serial_Number"] == chosen_serial].iloc[0]
             st.markdown(
                 f"**Overall Status:** `{rec['Overall_Status']}` &nbsp;|&nbsp; "
-                f"**Presence:** `{rec['Presence_Combo']}` &nbsp;|&nbsp; "
+                f"**Match Method:** `{rec.get('Match_Method', 'Serial Number')}` &nbsp;|&nbsp; "
+                f"**Priority:** `{rec.get('Priority_Tier', 'Standard')}` &nbsp;|&nbsp; "
                 f"**Issues:** `{rec['Issues_List']}`"
             )
+            fix_notes = [
+                f"**{lbl}:** `{rec.get(col)}`"
+                for lbl, col in [
+                    ("Suggested HCN Fix", "Suggested_HCN_Fix"),
+                    ("Suggested Parcel Fix", "Suggested_Parcel_Fix"),
+                    ("Suggested DMA Fix", "Suggested_DMA_Fix"),
+                ]
+                if rec.get(col, "")
+            ]
+            if fix_notes:
+                st.info(" &nbsp;|&nbsp; ".join(fix_notes))
             insp_rows = []
             for s in result.active_systems:
                 insp_rows.append(
@@ -494,8 +553,9 @@ def render_gap_explorer(
                         "Raw Serial": rec.get(f"{s}_Serial", ""),
                         "Raw HCN": rec.get(f"{s}_HCN", ""),
                         "Raw Parcel ID": rec.get(f"{s}_Parcel", ""),
-                        "X_UTM37N": rec.get(f"{s}_X_UTM37N", ""),
-                        "Y_UTM37N": rec.get(f"{s}_Y_UTM37N", ""),
+                        "Account ID": rec.get(f"{s}_Account", ""),
+                        "DMA / DMZ": f"{rec.get(f'{s}_DMA', '')} / {rec.get(f'{s}_DMZ', '')}".strip(" /"),
+                        "Lifecycle": rec.get(f"{s}_Lifecycle", ""),
                         "Dup Count": rec.get(f"{s}_Dup_Count", 0),
                         "Source File": rec.get(f"{s}_Source_File", ""),
                         "Source Row": rec.get(f"{s}_Source_Row", ""),

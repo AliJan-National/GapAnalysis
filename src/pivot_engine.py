@@ -11,9 +11,15 @@ from src.analyzer import ReconciliationResult
 PIVOT_DIMENSIONS = [
     "Overall_Status",
     "Presence_Combo",
+    "Match_Method",
+    "Priority_Tier",
+    "Lifecycle_Status",
     "Zone_Group",
+    "Serial_Status",
     "HCN_Status",
     "Parcel_Status",
+    "DMA_Status",
+    "DMZ_Status",
     "Coord_Diff_Status",
     "In_GIS",
     "In_WMS",
@@ -104,6 +110,13 @@ def build_preset_pivots(result: ReconciliationResult) -> dict[str, pd.DataFrame]
         values="Serial_Number",
         aggfunc="count",
     )
+    presets["Status_by_Priority_Tier"] = build_pivot_table(
+        df,
+        rows=["Overall_Status"],
+        columns=["Priority_Tier"],
+        values="Serial_Number",
+        aggfunc="count",
+    )
     presets["HCN_vs_Parcel_Status"] = build_pivot_table(
         df,
         rows=["HCN_Status"],
@@ -119,10 +132,10 @@ def build_preset_pivots(result: ReconciliationResult) -> dict[str, pd.DataFrame]
             values="Serial_Number",
             aggfunc="count",
         )
-    presets["Presence_by_Issue_Count"] = build_pivot_table(
+    presets["Match_Method_Summary"] = build_pivot_table(
         df,
-        rows=["Presence_Combo"],
-        columns=["Issue_Count"],
+        rows=["Match_Method"],
+        columns=["Overall_Status"],
         values="Serial_Number",
         aggfunc="count",
     )

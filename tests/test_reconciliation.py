@@ -122,3 +122,173 @@ def test_two_way_reconciliation_and_mapping_templates():
     )
     assert res.active_systems == ["GIS", "C2M"]
     assert res.kpis["fully_matched"] == 1
+
+
+def test_two_pass_meter_replacement_account_chain_dma_and_consensus():
+    gis_df = _make_df(
+        [
+            # 1. Meter replacement: GIS has old serial, C2M+WMS have new serial, same HCN+Parcel
+            {
+                "SERIALNUMBER": "63993554",
+                "HCN": "3031801078001",
+                "PARCELID": "40026073",
+                "DMANAME": "AZI-14",
+                "DMZNAME": "AZZ",
+                "ASSETSTATUS": "Active",
+            },
+            # 2. 2-of-3 consensus Parcel fix + DMA mismatch in GIS
+            {
+                "SERIALNUMBER": "62103532",
+                "HCN": "3032100144000",
+                "PARCELID": "40045740",
+                "DMANAME": "WRONG-DMA",
+                "DMZNAME": "AZZ",
+                "ASSETSTATUS": "Active",
+            },
+            # 3. Contested full match (duplicated serial in GIS)
+            {
+                "SERIALNUMBER": "71072354",
+                "HCN": "306820420374",
+                "PARCELID": "40669131",
+                "DMANAME": "WAD-01",
+                "DMZNAME": "SHZ",
+                "ASSETSTATUS": "Active",
+            },
+            {
+                "SERIALNUMBER": "71072354",
+                "HCN": "306820420374",
+                "PARCELID": "40669131",
+                "DMANAME": "WAD-01",
+                "DMZNAME": "SHZ",
+                "ASSETSTATUS": "Active",
+            },
+            # 4. Active GIS-matched vs Account-chain WMS link
+            {
+                "SERIALNUMBER": "88728482",
+                "HCN": "304296109700",
+                "PARCELID": "40222786",
+                "DMANAME": "BAD-02",
+                "DMZNAME": "SHZ",
+                "ASSETSTATUS": "Active",
+            },
+        ]
+    )
+    c2m_df = _make_df(
+        [
+            {
+                "METER_ID": "90724490",
+                "HCN": "3031801078001",
+                "PARCEL_ID": "40026073",
+                "ACCOUNT_ID": "3792110004",
+                "DISTRICT_METERING_AREA": "AZI-14",
+                "DISTRICT_METERING_ZONE": "AZZ",
+                "C2M_CUSTOMER_STATUS": "ACTIVE",
+            },
+            {
+                "METER_ID": "62103532",
+                "HCN": "3032100144000",
+                "PARCEL_ID": "40049999",  # C2M wrong parcel; GIS+WMS agree
+                "ACCOUNT_ID": "3793600004",
+                "DISTRICT_METERING_AREA": "AZI-09",
+                "DISTRICT_METERING_ZONE": "AZZ",
+                "C2M_CUSTOMER_STATUS": "ACTIVE",
+            },
+            {
+                "METER_ID": "71072354",
+                "HCN": "306820420374",
+                "PARCEL_ID": "40669131",
+                "ACCOUNT_ID": "3799900001",
+                "DISTRICT_METERING_AREA": "WAD-01",
+                "DISTRICT_METERING_ZONE": "SHZ",
+                "C2M_CUSTOMER_STATUS": "ACTIVE",
+            },
+            {
+                "METER_ID": "88728482",
+                "HCN": "304296109700",
+                "PARCEL_ID": "40222786",
+                "ACCOUNT_ID": "4296109700",
+                "DISTRICT_METERING_AREA": "BAD-02",
+                "DISTRICT_METERING_ZONE": "SHZ",
+                "C2M_CUSTOMER_STATUS": "ACTIVE",
+            },
+        ]
+    )
+    wms_df = _make_df(
+        [
+            {
+                "METER_NUMBER": "90724490",
+                "CCB_HCN": "3031801078001",
+                "CCB_PARCEL_ID": "40026073",
+                "ACCOUNT_ID": "3792110004",
+                "DMANAME": "AZI-14",
+                "DMZNAME": "AZZ",
+            },
+            {
+                "METER_NUMBER": "62103532",
+                "CCB_HCN": "3032100144000",
+                "CCB_PARCEL_ID": "40045740",
+                "ACCOUNT_ID": "3793600004",
+                "DMANAME": "AZI-09",
+                "DMZNAME": "AZZ",
+            },
+            {
+                "METER_NUMBER": "71072354",
+                "CCB_HCN": "306820420374",
+                "CCB_PARCEL_ID": "40669131",
+                "ACCOUNT_ID": "3799900001",
+                "DMANAME": "WAD-01",
+                "DMZNAME": "SHZ",
+            },
+            # Linked to C2M via ACCOUNT_ID even though WMS serial differs & isn't in GIS/C2M serials
+            {
+                "METER_NUMBER": "OLD-WMS-SER",
+                "CCB_HCN": "304296109700",
+                "CCB_PARCEL_ID": "40222786",
+                "ACCOUNT_ID": "4296109700",
+                "DMANAME": "BAD-02",
+                "DMZNAME": "SHZ",
+            },
+        ]
+    )
+
+    # Verify auto_suggest_mapping handles real Madinah COMP column names automatically
+    g_map, _ = auto_suggest_mapping(list(gis_df.columns))
+    c_map, _ = auto_suggest_mapping(list(c2m_df.columns))
+    w_map, _ = auto_suggest_mapping(list(wms_df.columns))
+    assert g_map.Serial_Number == "SERIALNUMBER"
+    assert g_map.DMA == "DMANAME"
+    assert c_map.Serial_Number == "METER_ID"
+    assert c_map.DMA == "DISTRICT_METERING_AREA"
+    assert c_map.Account_ID == "ACCOUNT_ID"
+    assert w_map.Serial_Number == "METER_NUMBER"
+    assert w_map.HCN == "CCB_HCN"
+
+    res = run_reconciliation(
+        {"GIS": gis_df, "WMS": wms_df, "C2M": c2m_df},
+        {"GIS": g_map, "WMS": w_map, "C2M": c_map},
+        NormalizationConfig(),
+        SpatialConfig(),
+    )
+
+    assert res.kpis["total_unique_meters"] == 4
+    m = res.master_df.set_index("GIS_Serial")
+
+    # Meter 1: Matched via HCN+Parcel Fallback -> Serial Mismatch Only
+    assert m.loc["63993554", "Match_Method"] == "HCN + Parcel Fallback"
+    assert m.loc["63993554", "Overall_Status"] == "Serial Mismatch Only (Meter Replacement)"
+    assert m.loc["63993554", "C2M_Serial"] == "90724490"
+
+    # Meter 2: Consensus Parcel Fix (GIS+WMS agree -> Update C2M) + DMA Fix (C2M+WMS agree -> Update GIS)
+    assert "Update C2M" in m.loc["62103532", "Suggested_Parcel_Fix"]
+    assert "40045740" in m.loc["62103532", "Suggested_Parcel_Fix"]
+    assert "Update GIS" in m.loc["62103532", "Suggested_DMA_Fix"]
+    assert "AZI-09" in m.loc["62103532", "Suggested_DMA_Fix"]
+
+    # Meter 3: Contested Full Match
+    assert m.loc["71072354", "Overall_Status"] == "Contested Full Match (Duplicate in Source)"
+
+    # Meter 4: Account_ID Chain linked WMS into GIS+C2M row
+    assert m.loc["88728482", "Match_Method"] == "Account_ID Chain"
+    assert bool(m.loc["88728482", "In_WMS"]) is True
+    assert m.loc["88728482", "Priority_Tier"] == "High (Active Meter)"
+

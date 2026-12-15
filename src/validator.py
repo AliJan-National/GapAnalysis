@@ -55,7 +55,15 @@ def validate_inputs(
             continue
 
         # Warn on optional missing column references or partial coordinate pairs
-        for opt_label in ("HCN", "Parcel_ID", "Group_Field"):
+        for opt_label in (
+            "HCN",
+            "Parcel_ID",
+            "Account_ID",
+            "DMA",
+            "DMZ",
+            "Lifecycle_Status",
+            "Group_Field",
+        ):
             col = getattr(mapping, opt_label)
             if col and col not in df.columns:
                 warnings.append(

@@ -183,8 +183,13 @@ def _build_executive_summary_sheet(
         ("Missing in GIS (Unique Meters)", k["missing_in_gis"], f"{(k['missing_in_gis'] / total_unique) * 100:.2f}%"),
         ("Missing in WMS (Unique Meters)", k["missing_in_wms"], f"{(k['missing_in_wms'] / total_unique) * 100:.2f}%"),
         ("Missing in C2M (Unique Meters)", k["missing_in_c2m"], f"{(k['missing_in_c2m'] / total_unique) * 100:.2f}%"),
+        ("Serial Mismatches (Meter Replacements)", k.get("serial_mismatches", 0), f"{(k.get('serial_mismatches', 0) / total_unique) * 100:.2f}%"),
         ("HCN Mismatches", k["hcn_mismatches"], f"{(k['hcn_mismatches'] / total_unique) * 100:.2f}%"),
         ("Parcel ID Mismatches", k["parcel_mismatches"], f"{(k['parcel_mismatches'] / total_unique) * 100:.2f}%"),
+        ("DMA / DMZ Mismatches", k.get("dma_dmz_mismatches", 0), f"{(k.get('dma_dmz_mismatches', 0) / total_unique) * 100:.2f}%"),
+        ("Contested Full Matches (Duplicates)", k.get("contested_full_matches", 0), f"{(k.get('contested_full_matches', 0) / total_unique) * 100:.2f}%"),
+        ("Matched via Fallback / Account Chain", k.get("secondary_matched_count", 0), f"{(k.get('secondary_matched_count', 0) / total_unique) * 100:.2f}%"),
+        ("High Priority Gaps (Active Meters)", k.get("high_priority_active_gaps", 0), f"{(k.get('high_priority_active_gaps', 0) / total_unique) * 100:.2f}%"),
         ("Meters with Multiple Issues", k["multiple_issues_meters"], f"{(k['multiple_issues_meters'] / total_unique) * 100:.2f}%"),
         ("Duplicate Serial Rows (Across Systems)", k["duplicate_serial_rows"], "-"),
         ("Blank / Missing Serial Rows", k["blank_serial_rows"], "-"),
@@ -313,10 +318,16 @@ def generate_excel_report(
         c
         for c in [
             "Serial_Number",
+            "Match_Method",
             "Presence_Combo",
             "Overall_Status",
+            "Priority_Tier",
+            "Lifecycle_Status",
+            "Serial_Status",
             "HCN_Status",
             "Parcel_Status",
+            "DMA_Status",
+            "DMZ_Status",
             "Coord_Diff_Status",
             "Zone_Group",
             "In_GIS",
@@ -341,14 +352,19 @@ def generate_excel_report(
         if not c.endswith("_Trim_Serial")
         and not c.endswith("_Trim_HCN")
         and not c.endswith("_Trim_Parcel")
+        and not c.endswith("_Trim_DMA")
+        and not c.endswith("_Trim_DMZ")
         and not c.endswith("_HCN_Missing")
         and not c.endswith("_Parcel_Missing")
+        and not c.endswith("_Account_Missing")
+        and not c.endswith("_DMA_Missing")
+        and not c.endswith("_DMZ_Missing")
     ]
     _write_dataframe_sheet(
         wb,
         "04_Master_Reconciliation",
         result.master_df[master_export_cols],
-        status_highlight_cols={"Overall_Status", "HCN_Status", "Parcel_Status"},
+        status_highlight_cols={"Overall_Status", "Serial_Status", "HCN_Status", "Parcel_Status", "DMA_Status"},
     )
 
     # 5-10. Pairwise Directed Gaps
@@ -364,14 +380,25 @@ def generate_excel_report(
         c
         for c in [
             "Serial_Number",
+            "Match_Method",
             "Presence_Combo",
             "Overall_Status",
+            "Priority_Tier",
+            "GIS_Serial",
+            "WMS_Serial",
+            "C2M_Serial",
             "GIS_HCN",
             "WMS_HCN",
             "C2M_HCN",
+            "Suggested_HCN_Fix",
             "GIS_Parcel",
             "WMS_Parcel",
             "C2M_Parcel",
+            "Suggested_Parcel_Fix",
+            "GIS_DMA",
+            "WMS_DMA",
+            "C2M_DMA",
+            "Suggested_DMA_Fix",
             "Zone_Group",
             "X_UTM37N",
             "Y_UTM37N",
@@ -445,6 +472,22 @@ def generate_excel_report(
         "16_Multiple_Issues",
         result.multiple_issues_df[compact_cols] if not result.multiple_issues_df.empty else result.multiple_issues_df,
         empty_message="0 meters have multiple simultaneous issues.",
+    )
+
+    # 17. Serial Mismatches (Meter Replacements matched via HCN+Parcel / Account Chain)
+    _write_dataframe_sheet(
+        wb,
+        "17_Serial_Mismatches",
+        result.serial_mismatches[compact_cols] if not result.serial_mismatches.empty else result.serial_mismatches,
+        empty_message="0 secondary-matched Serial Number mismatches found.",
+    )
+
+    # 18. DMA / DMZ Mismatches
+    _write_dataframe_sheet(
+        wb,
+        "18_DMA_DMZ_Mismatches",
+        result.dma_dmz_mismatches[compact_cols] if not result.dma_dmz_mismatches.empty else result.dma_dmz_mismatches,
+        empty_message="0 cross-system DMA or DMZ mismatches found.",
     )
 
     buf = io.BytesIO()

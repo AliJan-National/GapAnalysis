@@ -10,7 +10,7 @@ from typing import Any, Optional
 import pandas as pd
 import streamlit as st
 
-from src.analyzer import ReconciliationResult, run_reconciliation
+from src.analyzer import ReconciliationOptions, ReconciliationResult, run_reconciliation
 from src.cleaner import NormalizationConfig
 from src.dashboard import (
     render_executive_overview,
@@ -241,6 +241,32 @@ def _render_mapping_controls(
         key=f"map_{sys_name}_group",
     )
 
+    with st.expander("Utility Identity, DMA/DMZ & Lifecycle Mappings (Optional)", expanded=False):
+        acct_sel = st.selectbox(
+            _lbl("Account ID (for WMS↔C2M Chain)", "Account_ID"),
+            options=options,
+            index=_idx(base_map.Account_ID),
+            key=f"map_{sys_name}_acct",
+        )
+        dma_sel = st.selectbox(
+            _lbl("DMA (District Metering Area)", "DMA"),
+            options=options,
+            index=_idx(base_map.DMA),
+            key=f"map_{sys_name}_dma",
+        )
+        dmz_sel = st.selectbox(
+            _lbl("DMZ (District Metering Zone)", "DMZ"),
+            options=options,
+            index=_idx(base_map.DMZ),
+            key=f"map_{sys_name}_dmz",
+        )
+        lc_sel = st.selectbox(
+            _lbl("Lifecycle / Customer Status", "Lifecycle_Status"),
+            options=options,
+            index=_idx(base_map.Lifecycle_Status),
+            key=f"map_{sys_name}_lc",
+        )
+
     with st.expander("Coordinate & Extra Field Mappings (Optional)", expanded=False):
         x_sel = st.selectbox(
             "X Coordinate / Easting",
@@ -269,7 +295,21 @@ def _render_mapping_controls(
         extra_opts = [
             c
             for c in clean_cols
-            if c not in {serial_sel, hcn_sel, parcel_sel, group_sel, x_sel, y_sel, lat_sel, lon_sel}
+            if c
+            not in {
+                serial_sel,
+                hcn_sel,
+                parcel_sel,
+                acct_sel,
+                dma_sel,
+                dmz_sel,
+                lc_sel,
+                group_sel,
+                x_sel,
+                y_sel,
+                lat_sel,
+                lon_sel,
+            }
         ]
         extra_sel = st.multiselect(
             "Additional Fields to Compare",
@@ -285,6 +325,10 @@ def _render_mapping_controls(
         Serial_Number=_val(serial_sel),
         HCN=_val(hcn_sel),
         Parcel_ID=_val(parcel_sel),
+        Account_ID=_val(acct_sel),
+        DMA=_val(dma_sel),
+        DMZ=_val(dmz_sel),
+        Lifecycle_Status=_val(lc_sel),
         X_Coord=_val(x_sel),
         Y_Coord=_val(y_sel),
         Latitude=_val(lat_sel),
@@ -564,6 +608,15 @@ def main() -> None:
                     value=True,
                 )
                 strip_dashes = st.checkbox("Remove spaces and dashes (-)", value=False)
+                st.markdown("**Two-Pass Matching Rules**")
+                use_hcn_parcel_fallback = st.checkbox(
+                    "Enable Secondary HCN + Parcel Fallback (detect meter replacements / Serial Mismatch Only)",
+                    value=True,
+                )
+                use_account_chain = st.checkbox(
+                    "Enable Account ID Chain Linkage (WMS ↔ C2M)",
+                    value=True,
+                )
             with r_c2:
                 st.markdown("**Spatial Reference & Distance Thresholds (Madinah UTM 37N)**")
                 sp_crs = st.selectbox(
@@ -613,7 +666,14 @@ def main() -> None:
                         st.write("Executing Full Outer Join, Duplicate & Cardinality Audits...")
                         st.write("Evaluating Madinah EPSG:32637 Spatial Integrity...")
                         res = run_reconciliation(
-                            loaded_raw_dfs, user_mappings, norm_cfg, spatial_cfg
+                            loaded_raw_dfs,
+                            user_mappings,
+                            norm_cfg,
+                            spatial_cfg,
+                            options=ReconciliationOptions(
+                                enable_account_chain=use_account_chain,
+                                enable_secondary_hcn_parcel_match=use_hcn_parcel_fallback,
+                            ),
                         )
                         st.session_state["reconciliation_result"] = res
                         status.update(
