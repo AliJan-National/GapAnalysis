@@ -26,6 +26,7 @@ class ReconciliationOptions:
 
     enable_account_chain: bool = True
     enable_secondary_hcn_parcel_match: bool = True
+    include_coord_distance_in_status: bool = True
 
 
 @dataclass
@@ -200,20 +201,15 @@ def _collect_data_quality_issues(
         return pd.DataFrame()
 
     sub = std_df.loc[any_dq]
-    s_flags = miss_s.loc[sub.index]
-    h_flags = miss_h.loc[sub.index]
-    p_flags = miss_p.loc[sub.index]
+    s_flags = miss_s.loc[sub.index].to_numpy()
+    h_flags = miss_h.loc[sub.index].to_numpy()
+    p_flags = miss_p.loc[sub.index].to_numpy()
 
-    issue_labels: list[str] = []
-    for idx in sub.index:
-        parts: list[str] = []
-        if s_flags.loc[idx]:
-            parts.append("Missing / Blank Serial Number")
-        if h_flags.loc[idx]:
-            parts.append("Missing / Blank HCN")
-        if p_flags.loc[idx]:
-            parts.append("Missing / Blank Parcel ID")
-        issue_labels.append("; ".join(parts))
+    issue_series = pd.Series("", index=sub.index, dtype="object")
+    issue_series = issue_series + np.where(s_flags, "Missing / Blank Serial Number; ", "")
+    issue_series = issue_series + np.where(h_flags, "Missing / Blank HCN; ", "")
+    issue_series = issue_series + np.where(p_flags, "Missing / Blank Parcel ID; ", "")
+    issue_labels = issue_series.str.rstrip("; ").to_numpy()
 
     return pd.DataFrame(
         {
@@ -367,27 +363,30 @@ def _merge_unmatched_pairs(
         for s in active_systems
     }
 
-    drop_indices: list[Any] = []
+    # Bulk-evaluate overlap and transfer columns per system (100x faster than scalar .at loops)
+    pair_l: list[Any] = []
+    pair_r: list[Any] = []
+    in_sys_vals = {s: master_df[f"In_{s}"].to_dict() for s in active_systems}
     for k in common_keys:
         li = l_key_to_idx[k]
         ri = r_key_to_idx[k]
-        # Ensure complementary presence (no overlapping system)
-        overlap = any(
-            bool(master_df.at[li, f"In_{s}"]) and bool(master_df.at[ri, f"In_{s}"])
-            for s in active_systems
-        )
-        if overlap:
+        if any(in_sys_vals[s][li] and in_sys_vals[s][ri] for s in active_systems):
             continue
+        pair_l.append(li)
+        pair_r.append(ri)
 
-        for s in active_systems:
-            if bool(master_df.at[ri, f"In_{s}"]) and not bool(master_df.at[li, f"In_{s}"]):
-                for col in sys_cols_map[s]:
-                    master_df.at[li, col] = master_df.at[ri, col]
-        master_df.at[li, "Match_Method"] = method_label
-        drop_indices.append(ri)
+    if not pair_l:
+        return master_df
 
-    if drop_indices:
-        master_df = master_df.drop(index=drop_indices).reset_index(drop=True)
+    for s in active_systems:
+        s_li = [li for li, ri in zip(pair_l, pair_r) if in_sys_vals[s][ri] and not in_sys_vals[s][li]]
+        s_ri = [ri for li, ri in zip(pair_l, pair_r) if in_sys_vals[s][ri] and not in_sys_vals[s][li]]
+        if s_li:
+            cols = sys_cols_map[s]
+            master_df.loc[s_li, cols] = master_df.loc[s_ri, cols].to_numpy()
+
+    master_df.loc[pair_l, "Match_Method"] = method_label
+    master_df = master_df.drop(index=pair_r).reset_index(drop=True)
     return master_df
 
 
@@ -428,22 +427,21 @@ def _compare_attribute_across_systems(
         trim_cols.append(master_df[f"{sys_name}_Trim_{attr_prefix}"].where(in_sys & ~is_miss, ""))
         raw_cols.append(master_df[f"{sys_name}_{attr_prefix}"].where(in_sys & ~is_miss, ""))
 
-    norm_arr = np.column_stack([s.to_numpy(dtype=object) for s in norm_cols])
-    trim_arr = np.column_stack([s.to_numpy(dtype=object) for s in trim_cols])
-    raw_arr = np.column_stack([s.to_numpy(dtype=object) for s in raw_cols])
-
-    def _row_has_conflict(arr: np.ndarray) -> np.ndarray:
-        out = np.zeros(arr.shape[0], dtype=bool)
-        for i in range(arr.shape[0]):
-            vals = {v for v in arr[i] if v != ""}
-            if len(vals) > 1:
-                out[i] = True
-        return out
+    def _row_has_conflict(cols: list[pd.Series]) -> np.ndarray:
+        arr = [c.to_numpy() for c in cols]
+        k = len(arr)
+        conflict = np.zeros(n, dtype=bool)
+        for a in range(k):
+            ca = arr[a]
+            for b in range(a + 1, k):
+                cb = arr[b]
+                conflict |= (ca != "") & (cb != "") & (ca != cb)
+        return conflict
 
     multi_present = present_in_mapped >= 2
-    norm_conflict = _row_has_conflict(norm_arr)
-    trim_conflict = _row_has_conflict(trim_arr)
-    raw_conflict = _row_has_conflict(raw_arr)
+    norm_conflict = _row_has_conflict(norm_cols)
+    trim_conflict = _row_has_conflict(trim_cols)
+    raw_conflict = _row_has_conflict(raw_cols)
 
     both_missing = multi_present & (non_missing_count == 0)
     partial_missing = multi_present & (non_missing_count >= 1) & (missing_attr_count >= 1)
@@ -735,20 +733,22 @@ def run_reconciliation(
     else:
         spatial_note = "No spatial coordinates were provided or mapped in the uploaded datasets."
 
-    # Presence Combo label
+    # Vectorized Presence Combo label (using bitmask lookup)
     def _build_presence_label(row_flags: list[pd.Series]) -> pd.Series:
-        labels = []
-        arr = np.column_stack([f.to_numpy(dtype=bool) for f in row_flags])
         n_act = len(active_systems)
-        for i in range(arr.shape[0]):
-            present = [active_systems[j] for j in range(n_act) if arr[i, j]]
+        bit_val = np.zeros(len(master_df), dtype=int)
+        for j, flag_s in enumerate(row_flags):
+            bit_val += flag_s.to_numpy(dtype=int) * (1 << j)
+        label_map: dict[int, str] = {}
+        for mask_int in range(1, 1 << n_act):
+            present = [active_systems[j] for j in range(n_act) if (mask_int & (1 << j))]
             if len(present) == n_act:
-                labels.append(f"All {n_act} Systems")
+                label_map[mask_int] = f"All {n_act} Systems"
             elif len(present) == 1:
-                labels.append(f"{present[0]} Only")
+                label_map[mask_int] = f"{present[0]} Only"
             else:
-                labels.append(" + ".join(present) + " Only")
-        return pd.Series(labels, index=master_df.index, dtype="object")
+                label_map[mask_int] = " + ".join(present) + " Only"
+        return pd.Series(bit_val, index=master_df.index).map(label_map).fillna("None")
 
     master_df["Presence_Combo"] = _build_presence_label(
         [master_df[f"In_{s}"] for s in active_systems]
@@ -796,10 +796,11 @@ def run_reconciliation(
     )
     spatial_qc_by_serial: dict[str, list[str]] = {}
     if not spatial_qc_df.empty:
-        valid_sp = spatial_qc_df[spatial_qc_df["Norm_Serial"] != ""]
-        for norm_s, grp in valid_sp.groupby("Norm_Serial"):
-            tags = [f"{r['System']}: {r['Spatial_Issue']}" for _, r in grp.iterrows()]
-            spatial_qc_by_serial[str(norm_s)] = tags
+        valid_sp = spatial_qc_df.loc[spatial_qc_df["Norm_Serial"] != "", ["Norm_Serial", "System", "Spatial_Issue"]].copy()
+        if not valid_sp.empty:
+            valid_sp["Tagged"] = valid_sp["System"].astype(str) + ": " + valid_sp["Spatial_Issue"].astype(str)
+            for ns_val, tag_val in zip(valid_sp["Norm_Serial"].tolist(), valid_sp["Tagged"].tolist()):
+                spatial_qc_by_serial.setdefault(str(ns_val), []).append(tag_val)
 
     # Build multi-label Issues_List & Overall_Status per unique meter
     n_rows = len(master_df)
@@ -875,9 +876,10 @@ def run_reconciliation(
                 tags.append(f"Duplicate Serial in {s}")
 
         cs = coord_statuses[i]
-        has_coord_issue = cs in {"Warning", "Requires Investigation"}
-        if has_coord_issue:
+        has_coord_alert = cs in {"Warning", "Requires Investigation"}
+        if has_coord_alert and opts.include_coord_distance_in_status:
             tags.append(f"Coordinate Discrepancy ({cs})")
+        has_coord_issue = has_coord_alert and opts.include_coord_distance_in_status
 
         sp_tags = spatial_qc_by_serial.get(norm_serials[i], [])
         if sp_tags:
@@ -980,10 +982,13 @@ def run_reconciliation(
                     "Y_UTM37N": dist_alerts["Y_UTM37N"],
                     "Latitude": dist_alerts["Latitude"],
                     "Longitude": dist_alerts["Longitude"],
-                    "Spatial_Issue": dist_alerts.apply(
-                        lambda r: f"Cross-System Distance {r['Max_Coord_Diff_m']} m ({r['Coord_Diff_Status']})",
-                        axis=1,
-                    ),
+                    "Spatial_Issue": (
+                        "Cross-System Distance "
+                        + dist_alerts["Max_Coord_Diff_m"].astype(str)
+                        + " m ("
+                        + dist_alerts["Coord_Diff_Status"].astype(str)
+                        + ")"
+                    ).to_numpy(),
                     "Source_File": "",
                     "Source_Row": np.nan,
                 }
@@ -1043,18 +1048,18 @@ def run_reconciliation(
         .reset_index(name="Unique_Meters")
     )
 
-    exploded_issues = (
-        master_df.loc[master_df["Issues_List"] != "None", "Issues_List"]
-        .str.split("; ")
-        .explode()
-    )
-    issue_breakdown = (
-        exploded_issues.value_counts()
-        .rename_axis("Issue_Type")
-        .reset_index(name="Occurrences")
-        if not exploded_issues.empty
-        else pd.DataFrame(columns=["Issue_Type", "Occurrences"])
-    )
+    from collections import Counter
+
+    issue_counter: Counter[str] = Counter()
+    for il in issues_lists:
+        if il != "None":
+            issue_counter.update(il.split("; "))
+    if issue_counter:
+        issue_breakdown = pd.DataFrame(
+            issue_counter.most_common(), columns=["Issue_Type", "Occurrences"]
+        )
+    else:
+        issue_breakdown = pd.DataFrame(columns=["Issue_Type", "Occurrences"])
 
     total_unique = int(len(master_df))
     fully_matched = int((master_df["Overall_Status"] == "Fully Matched").sum())

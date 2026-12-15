@@ -468,14 +468,30 @@ def render_gap_explorer(
     c_info, c_dl = st.columns([3, 1])
     c_info.markdown(f"**{sel_cat}** — **{len(view_df):,}** record(s)")
     if not view_df.empty:
-        csv_bytes = view_df[display_cols].to_csv(index=False).encode("utf-8-sig")
-        c_dl.download_button(
-            label="⬇ Download View (CSV)",
-            data=csv_bytes,
-            file_name=f"{sel_cat.lower().replace(' ', '_').replace('->', 'to')}.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+        safe_fn = f"{sel_cat.lower().replace(' ', '_').replace('->', 'to')}.csv"
+        if len(view_df) <= 5000:
+            c_dl.download_button(
+                label="⬇ Download View (CSV)",
+                data=view_df[display_cols].to_csv(index=False).encode("utf-8-sig"),
+                file_name=safe_fn,
+                mime="text/csv",
+                use_container_width=True,
+            )
+        else:
+            if c_dl.button("Prepare View CSV", key=f"prep_csv_{sel_cat}", use_container_width=True):
+                st.session_state["gap_view_csv"] = (
+                    sel_cat,
+                    view_df[display_cols].to_csv(index=False).encode("utf-8-sig"),
+                )
+            cached_csv = st.session_state.get("gap_view_csv")
+            if cached_csv and cached_csv[0] == sel_cat:
+                c_dl.download_button(
+                    label="⬇ Download View (CSV)",
+                    data=cached_csv[1],
+                    file_name=safe_fn,
+                    mime="text/csv",
+                    use_container_width=True,
+                )
 
     if view_df.empty:
         st.success(f"0 records found in '{sel_cat}'.")
@@ -622,24 +638,36 @@ def render_spatial_view(
     """Render interactive Madinah PyDeck WebGL map and Spatial QC tables."""
     st.info(result.spatial_note)
 
-    mappable = filtered_df[
+    mappable_mask = (
         filtered_df["Latitude"].notna()
         & filtered_df["Longitude"].notna()
-        & (filtered_df["Latitude"].between(-85, 85))
-        & (filtered_df["Longitude"].between(-180, 180))
-    ].copy()
+        & filtered_df["Latitude"].between(-85, 85)
+        & filtered_df["Longitude"].between(-180, 180)
+    )
+    mappable_count = int(mappable_mask.sum())
 
-    if mappable.empty:
+    if mappable_count == 0:
         st.warning("No valid geographic coordinates are available to plot on the Madinah map.")
     else:
-        max_pts = 50000
-        if len(mappable) > max_pts:
+        max_pts = 20000
+        map_cols = [
+            "Serial_Number",
+            "Overall_Status",
+            "Presence_Combo",
+            "GIS_HCN",
+            "C2M_HCN",
+            "Issues_List",
+            "Latitude",
+            "Longitude",
+        ]
+        mappable_sub = filtered_df.loc[mappable_mask, map_cols]
+        if mappable_count > max_pts:
             st.caption(
-                f"Sampling {max_pts:,} of {len(mappable):,} mappable meters for smooth WebGL map rendering."
+                f"Sampling {max_pts:,} of {mappable_count:,} mappable meters for smooth WebGL map rendering."
             )
-            plot_df = mappable.sample(n=max_pts, random_state=42).copy()
+            plot_df = mappable_sub.sample(n=max_pts, random_state=42).copy()
         else:
-            plot_df = mappable.copy()
+            plot_df = mappable_sub.copy()
 
         plot_df["color"] = plot_df["Overall_Status"].map(_status_rgb)
         center_lat = float(plot_df["Latitude"].median())
@@ -647,19 +675,7 @@ def render_spatial_view(
 
         layer = pdk.Layer(
             "ScatterplotLayer",
-            data=plot_df[
-                [
-                    "Serial_Number",
-                    "Overall_Status",
-                    "Presence_Combo",
-                    "GIS_HCN",
-                    "C2M_HCN",
-                    "Issues_List",
-                    "Latitude",
-                    "Longitude",
-                    "color",
-                ]
-            ].fillna(""),
+            data=plot_df.fillna(""),
             get_position="[Longitude, Latitude]",
             get_fill_color="color",
             get_radius=18,
@@ -701,9 +717,20 @@ def render_spatial_view(
     else:
         st.warning(f"Detected **{len(sp_df):,}** spatial discrepancy record(s).")
         st.dataframe(sp_df.head(1000), use_container_width=True)
-        st.download_button(
-            "⬇ Download Spatial Discrepancies (CSV)",
-            data=sp_df.to_csv(index=False).encode("utf-8-sig"),
-            file_name="spatial_discrepancies.csv",
-            mime="text/csv",
-        )
+        if len(sp_df) <= 5000:
+            st.download_button(
+                "⬇ Download Spatial Discrepancies (CSV)",
+                data=sp_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="spatial_discrepancies.csv",
+                mime="text/csv",
+            )
+        else:
+            if st.button("Prepare Spatial Discrepancies CSV", key="prep_sp_csv"):
+                st.session_state["sp_csv_bytes"] = sp_df.to_csv(index=False).encode("utf-8-sig")
+            if st.session_state.get("sp_csv_bytes"):
+                st.download_button(
+                    "⬇ Download Spatial Discrepancies (CSV)",
+                    data=st.session_state["sp_csv_bytes"],
+                    file_name="spatial_discrepancies.csv",
+                    mime="text/csv",
+                )

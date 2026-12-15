@@ -1,9 +1,8 @@
-"""Spatial coordinate normalization, Madinah QC checks, and cross-system distance analysis."""
+"""Spatial coordinate normalization, Madinah Province QC checks, and cross-system distance analysis."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -18,10 +17,11 @@ class SpatialConfig:
     """User-configurable spatial CRS, bounding box, and distance tolerances."""
 
     crs: str = DEFAULT_CRS
-    min_x: float = 450000.0
-    max_x: float = 680000.0
-    min_y: float = 2600000.0
-    max_y: float = 2850000.0
+    # Madinah Province (Madinah City, Yanbu, Badr, Al Ula, Khaybar, Al Mahd) in EPSG:32637
+    min_x: float = 310000.0
+    max_x: float = 820000.0
+    min_y: float = 2480000.0
+    max_y: float = 3160000.0
     acceptable_dist_m: float = 1.0
     warning_dist_m: float = 5.0
     coincident_precision_decimals: int = 1  # 0.1m precision for coincident check
@@ -38,6 +38,7 @@ def resolve_tabular_coordinates(
     has_geom = bool(out["_has_geometry_col"].any()) if "_has_geometry_col" in out else False
     if has_geom:
         out["_has_spatial_data"] = True
+        out["_swapped_latlon"] = False
         return out
 
     has_xy = bool(
@@ -55,9 +56,11 @@ def resolve_tabular_coordinates(
 
     if not has_xy and not has_latlon:
         out["_has_spatial_data"] = False
+        out["_swapped_latlon"] = False
         return out
 
     out["_has_spatial_data"] = True
+    out["_swapped_latlon"] = False
 
     if has_xy:
         xs = pd.to_numeric(raw_df[mapping.X_Coord], errors="coerce").astype("float64")
@@ -71,9 +74,17 @@ def resolve_tabular_coordinates(
         lon = pd.Series(np.nan, index=out.index, dtype="float64")
         lat = pd.Series(np.nan, index=out.index, dtype="float64")
 
+        # Auto-detect if X/Y are actually geographic WGS84 degrees (e.g. X~39, Y~24)
+        eff_crs = source_crs
+        if valid_mask.any():
+            med_x = float(xs.loc[valid_mask].abs().median())
+            med_y = float(ys.loc[valid_mask].abs().median())
+            if med_x <= 180.0 and med_y <= 90.0:
+                eff_crs = WGS84_CRS
+
         if valid_mask.any():
             try:
-                src_obj = CRS.from_user_input(source_crs)
+                src_obj = CRS.from_user_input(eff_crs)
                 utm_obj = CRS.from_user_input(DEFAULT_CRS)
                 wgs_obj = CRS.from_user_input(WGS84_CRS)
                 vx = xs.loc[valid_mask].to_numpy()
@@ -108,7 +119,24 @@ def resolve_tabular_coordinates(
     out["_x_raw"] = lons.to_numpy()
     out["_y_raw"] = lats.to_numpy()
 
-    valid_mask = lats.notna() & lons.notna() & ~((lats == 0.0) & (lons == 0.0))
+    # Detect swapped Lat/Lon (e.g. Saudi Lat in 34..50 and Lon in 15..32) or out-of-range degrees
+    swapped_mask = (
+        lats.notna()
+        & lons.notna()
+        & (
+            (lats.abs() > 90.0)
+            | ((lons >= 15.0) & (lons <= 32.0) & (lats >= 34.0) & (lats <= 50.0))
+        )
+    )
+    out["_swapped_latlon"] = swapped_mask.to_numpy()
+
+    valid_mask = (
+        lats.notna()
+        & lons.notna()
+        & ~((lats == 0.0) & (lons == 0.0))
+        & (lats.abs() <= 90.0)
+        & (lons.abs() <= 180.0)
+    )
     x_utm = pd.Series(np.nan, index=out.index, dtype="float64")
     y_utm = pd.Series(np.nan, index=out.index, dtype="float64")
     if valid_mask.any():
@@ -136,7 +164,7 @@ def audit_system_spatial(
     system_name: str,
     config: SpatialConfig,
 ) -> pd.DataFrame:
-    """Audit a single system for missing geometry, (0,0), out-of-bounds, and coincident meters."""
+    """Vectorized audit for missing geometry, (0,0), swapped Lat/Lon, out-of-bounds, and coincident meters."""
     has_spatial = bool(df["_has_spatial_data"].any()) if "_has_spatial_data" in df else False
     if not has_spatial:
         return pd.DataFrame()
@@ -146,12 +174,13 @@ def audit_system_spatial(
     x_raw = pd.to_numeric(df["_x_raw"], errors="coerce")
     y_raw = pd.to_numeric(df["_y_raw"], errors="coerce")
 
-    geom_missing = df["_geom_missing"].astype(bool) | (x.isna() | y.isna())
-    geom_invalid = df["_geom_invalid"].astype(bool)
     is_zero = (x_raw == 0.0) & (y_raw == 0.0)
+    swapped = df["_swapped_latlon"].astype(bool) if "_swapped_latlon" in df else pd.Series(False, index=df.index)
+    geom_missing = (df["_geom_missing"].astype(bool) | x.isna() | y.isna()) & (~is_zero) & (~swapped)
+    geom_invalid = df["_geom_invalid"].astype(bool)
     non_finite = (~np.isfinite(x.fillna(0.0))) | (~np.isfinite(y.fillna(0.0)))
 
-    valid_coords = (~geom_missing) & (~geom_invalid) & (~is_zero) & (~non_finite)
+    valid_coords = (~geom_missing) & (~geom_invalid) & (~is_zero) & (~non_finite) & (~swapped) & x.notna() & y.notna()
     out_of_bounds = valid_coords & (
         (x < config.min_x)
         | (x > config.max_x)
@@ -159,55 +188,39 @@ def audit_system_spatial(
         | (y > config.max_y)
     )
 
-    # Coincident locations across distinct meters
     coincident = pd.Series(False, index=df.index, dtype="bool")
     if valid_coords.any():
         rx = x.loc[valid_coords].round(config.coincident_precision_decimals)
         ry = y.loc[valid_coords].round(config.coincident_precision_decimals)
         coord_key = rx.astype(str) + "_" + ry.astype(str)
-        dup_coord_mask = coord_key.duplicated(keep=False)
-        coincident.loc[valid_coords] = dup_coord_mask
+        coincident.loc[valid_coords] = coord_key.duplicated(keep=False)
 
-    any_issue = geom_missing | geom_invalid | is_zero | non_finite | out_of_bounds | coincident
+    any_issue = geom_missing | geom_invalid | is_zero | non_finite | swapped | out_of_bounds | coincident
     if not any_issue.any():
         return pd.DataFrame()
 
-    sub = df.loc[any_issue].copy()
-    issues_col: list[str] = []
-    idx_list = sub.index
-    gm = geom_missing.loc[idx_list]
-    gi = geom_invalid.loc[idx_list]
-    iz = is_zero.loc[idx_list]
-    nf = non_finite.loc[idx_list]
-    oob = out_of_bounds.loc[idx_list]
-    coin = coincident.loc[idx_list]
-
-    for i in idx_list:
-        tags: list[str] = []
-        if iz.loc[i]:
-            tags.append("Zero Coordinates (0,0)")
-        elif gm.loc[i]:
-            tags.append("Missing Geometry / Coordinates")
-        if gi.loc[i]:
-            tags.append("Invalid Geometry")
-        if nf.loc[i]:
-            tags.append("Non-Finite Coordinates")
-        if oob.loc[i]:
-            tags.append("Outside Madinah Bounding Box")
-        if coin.loc[i]:
-            tags.append("Coincident / Duplicate Location")
-        issues_col.append("; ".join(tags))
+    sub = df.loc[any_issue]
+    # Pure vectorized string concatenation (zero Python loops!)
+    s_tag = pd.Series("", index=sub.index, dtype="object")
+    s_tag = s_tag + np.where(is_zero.loc[sub.index], "Zero Coordinates (0,0); ", "")
+    s_tag = s_tag + np.where(swapped.loc[sub.index], "Swapped / Invalid Lat-Lon; ", "")
+    s_tag = s_tag + np.where(geom_missing.loc[sub.index], "Missing Geometry / Coordinates; ", "")
+    s_tag = s_tag + np.where(geom_invalid.loc[sub.index], "Invalid Geometry; ", "")
+    s_tag = s_tag + np.where(non_finite.loc[sub.index], "Non-Finite Coordinates; ", "")
+    s_tag = s_tag + np.where(out_of_bounds.loc[sub.index], "Outside Madinah Bounding Box; ", "")
+    s_tag = s_tag + np.where(coincident.loc[sub.index], "Coincident / Duplicate Location; ", "")
+    issues_col = s_tag.str.rstrip("; ")
 
     return pd.DataFrame(
         {
             "System": system_name,
             "Serial_Number": sub["_raw_serial"].to_numpy(),
             "Norm_Serial": sub["_norm_serial"].to_numpy(),
-            "X_UTM37N": x.loc[idx_list].to_numpy(),
-            "Y_UTM37N": y.loc[idx_list].to_numpy(),
+            "X_UTM37N": x.loc[sub.index].to_numpy(),
+            "Y_UTM37N": y.loc[sub.index].to_numpy(),
             "Latitude": sub["_lat"].to_numpy(),
             "Longitude": sub["_lon"].to_numpy(),
-            "Spatial_Issue": issues_col,
+            "Spatial_Issue": issues_col.to_numpy(),
             "Source_File": sub["_source_file"].to_numpy(),
             "Source_Row": sub["_source_row"].to_numpy(),
         }

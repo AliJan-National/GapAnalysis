@@ -101,7 +101,7 @@ def _clear_session() -> None:
     gc.collect()
 
 
-@st.cache_data(show_spinner="Loading dataset...", max_entries=8)
+@st.cache_data(show_spinner="Loading dataset...", max_entries=12)
 def _cached_load_file(
     temp_path: str,
     file_name: str,
@@ -116,6 +116,7 @@ def _cached_load_file(
     encoding: str,
     delimiter: str,
     crs_override: Optional[str],
+    nrows_preview: Optional[int] = None,
 ) -> pd.DataFrame:
     insp = FileInspection(
         file_name=file_name,
@@ -136,6 +137,7 @@ def _cached_load_file(
         encoding=encoding,
         delimiter=delimiter,
         crs_override=crs_override,
+        nrows_preview=nrows_preview,
     )
 
 
@@ -398,6 +400,7 @@ def main() -> None:
         # STEP 2: Select Layers / Sheets / Encoding & Preview
         # ------------------------------------------------------------------
         loaded_raw_dfs: dict[str, pd.DataFrame] = {}
+        file_load_specs: dict[str, list[dict[str, Any]]] = {}
 
         if st.session_state["demo_mode"]:
             loaded_raw_dfs = dict(st.session_state["demo_dfs"])
@@ -421,7 +424,8 @@ def main() -> None:
                     if not insps:
                         continue
                     uploaded_names[sys_name] = [i.file_name for i in insps]
-                    frames_for_sys: list[pd.DataFrame] = []
+                    preview_frames: list[pd.DataFrame] = []
+                    specs_for_sys: list[dict[str, Any]] = []
 
                     with st.expander(f"⚙️ {sys_name} File Options & Data Preview ({len(insps)} file(s))", expanded=True):
                         for f_idx, insp in enumerate(insps):
@@ -521,7 +525,7 @@ def main() -> None:
                                     )
 
                             try:
-                                df_loaded = _cached_load_file(
+                                df_prev = _cached_load_file(
                                     temp_path=insp.temp_path,
                                     file_name=insp.file_name,
                                     extension=insp.extension,
@@ -535,16 +539,31 @@ def main() -> None:
                                     encoding=enc,
                                     delimiter=delim,
                                     crs_override=crs_override,
+                                    nrows_preview=25,
                                 )
-                                frames_for_sys.append(df_loaded)
-                                show_c = [c for c in df_loaded.columns if not c.startswith("_")]
-                                st.caption(f"Loaded **{len(df_loaded):,}** rows × **{len(show_c)}** columns")
-                                st.dataframe(df_loaded[show_c].head(5), use_container_width=True)
+                                preview_frames.append(df_prev)
+                                specs_for_sys.append(
+                                    {
+                                        "insp": insp,
+                                        "layer_name": layer_sel,
+                                        "sheet_name": sheet_sel,
+                                        "header_row": int(header_row),
+                                        "encoding": enc,
+                                        "delimiter": delim,
+                                        "crs_override": crs_override,
+                                    }
+                                )
+                                show_c = [c for c in df_prev.columns if not c.startswith("_")]
+                                st.caption(
+                                    f"Preview ready ({len(show_c)} columns; full dataset loads when you click Run)"
+                                )
+                                st.dataframe(df_prev[show_c].head(5), use_container_width=True)
                             except DataIngestionError as exc:
                                 st.error(f"Error loading `{insp.file_name}`: {exc}")
 
-                    if frames_for_sys:
-                        loaded_raw_dfs[sys_name] = concat_system_frames(frames_for_sys)
+                    if preview_frames:
+                        loaded_raw_dfs[sys_name] = concat_system_frames(preview_frames)
+                        file_load_specs[sys_name] = specs_for_sys
 
                 st.session_state["uploaded_names"] = uploaded_names
 
@@ -625,12 +644,17 @@ def main() -> None:
                 th_c1, th_c2 = st.columns(2)
                 acc_m = th_c1.number_input("Acceptable Distance (m)", min_value=0.0, value=1.0, step=0.5)
                 warn_m = th_c2.number_input("Warning Threshold (m)", min_value=0.5, value=5.0, step=0.5)
-                with st.expander("Madinah Bounding Box (EPSG:32637)", expanded=False):
+                include_coord_dist_status = st.checkbox(
+                    "Count cross-system coordinate distance (> Warning m) in Overall_Status",
+                    value=False,
+                    help="Uncheck when WMS/C2M uses parcel centroids instead of meter-box coordinates; distances are still audited in Spatial QC.",
+                )
+                with st.expander("Madinah Province Bounding Box (EPSG:32637)", expanded=False):
                     b1, b2, b3, b4 = st.columns(4)
-                    min_x = b1.number_input("Min Easting", value=450000.0)
-                    max_x = b2.number_input("Max Easting", value=680000.0)
-                    min_y = b3.number_input("Min Northing", value=2600000.0)
-                    max_y = b4.number_input("Max Northing", value=2850000.0)
+                    min_x = b1.number_input("Min Easting", value=310000.0)
+                    max_x = b2.number_input("Max Easting", value=820000.0)
+                    min_y = b3.number_input("Min Northing", value=2480000.0)
+                    max_y = b4.number_input("Max Northing", value=3160000.0)
 
             norm_cfg = NormalizationConfig(
                 trim_whitespace=trim_ws,
@@ -654,34 +678,69 @@ def main() -> None:
                 use_container_width=True,
             )
             if run_clicked:
-                val_report = validate_inputs(loaded_raw_dfs, user_mappings)
-                for w in val_report.warnings:
-                    st.warning(w)
-                if not val_report.is_valid:
-                    for err in val_report.errors:
-                        st.error(err)
-                else:
-                    with st.status("Running 3-System Reconciliation & Spatial QC...", expanded=True) as status:
-                        st.write("Normalizing Serial Numbers, HCNs, and Parcel IDs...")
-                        st.write("Executing Full Outer Join, Duplicate & Cardinality Audits...")
+                with st.status("Loading Full Datasets & Running Reconciliation...", expanded=True) as status:
+                    if not st.session_state["demo_mode"] and file_load_specs:
+                        st.write("Reading full datasets into memory...")
+                        full_raw_dfs: dict[str, pd.DataFrame] = {}
+                        for sys_n, spec_list in file_load_specs.items():
+                            sys_frames: list[pd.DataFrame] = []
+                            for sp in spec_list:
+                                i_obj = sp["insp"]
+                                sys_frames.append(
+                                    _cached_load_file(
+                                        temp_path=i_obj.temp_path,
+                                        file_name=i_obj.file_name,
+                                        extension=i_obj.extension,
+                                        kind=i_obj.kind,
+                                        size_bytes=i_obj.size_bytes,
+                                        resolved_spatial_path=i_obj.resolved_spatial_path,
+                                        detected_crs=i_obj.detected_crs,
+                                        layer_name=sp["layer_name"],
+                                        sheet_name=sp["sheet_name"],
+                                        header_row=sp["header_row"],
+                                        encoding=sp["encoding"],
+                                        delimiter=sp["delimiter"],
+                                        crs_override=sp["crs_override"],
+                                        nrows_preview=None,
+                                    )
+                                )
+                            if sys_frames:
+                                full_raw_dfs[sys_n] = concat_system_frames(sys_frames)
+                    else:
+                        full_raw_dfs = loaded_raw_dfs
+
+                    val_report = validate_inputs(full_raw_dfs, user_mappings)
+                    for w in val_report.warnings:
+                        st.warning(w)
+                    if not val_report.is_valid:
+                        status.update(label="Validation failed", state="error", expanded=True)
+                        for err in val_report.errors:
+                            st.error(err)
+                    else:
+                        st.write("Normalizing Serial Numbers, HCNs, Parcel IDs & DMAs...")
+                        st.write("Executing Two-Pass Reconciliation, Duplicate & Cardinality Audits...")
                         st.write("Evaluating Madinah EPSG:32637 Spatial Integrity...")
                         res = run_reconciliation(
-                            loaded_raw_dfs,
+                            full_raw_dfs,
                             user_mappings,
                             norm_cfg,
                             spatial_cfg,
                             options=ReconciliationOptions(
                                 enable_account_chain=use_account_chain,
                                 enable_secondary_hcn_parcel_match=use_hcn_parcel_fallback,
+                                include_coord_distance_in_status=include_coord_dist_status,
                             ),
                         )
                         st.session_state["reconciliation_result"] = res
+                        st.session_state.pop("excel_bytes", None)
+                        st.session_state.pop("pdf_bytes", None)
+                        st.session_state.pop("master_csv_bytes", None)
                         status.update(
                             label=f"Reconciliation Complete: {res.kpis['total_unique_meters']:,} unique meters analyzed!",
                             state="complete",
                             expanded=False,
                         )
-                    st.rerun()
+                        st.rerun()
         elif len(active_systems) == 1:
             st.info("Upload at least one more system dataset (e.g., C2M or WMS) to enable reconciliation.")
 
@@ -776,14 +835,18 @@ def main() -> None:
             st.caption(
                 "Complete unified meter-level reconciliation table (UTF-8 with BOM for Excel Arabic compatibility)."
             )
-            master_csv = result.master_df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                label="⬇ Download Master CSV (.csv)",
-                data=master_csv,
-                file_name=f"Master_Reconciliation_{ts}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
+            if st.button("Prepare Master CSV (.csv)", use_container_width=True):
+                with st.spinner("Exporting Master Reconciliation CSV..."):
+                    st.session_state["master_csv_bytes"] = result.master_df.to_csv(index=False).encode("utf-8-sig")
+            if "master_csv_bytes" in st.session_state and st.session_state["master_csv_bytes"]:
+                st.download_button(
+                    label="⬇ Download Master CSV (.csv)",
+                    data=st.session_state["master_csv_bytes"],
+                    file_name=f"Master_Reconciliation_{ts}.csv",
+                    mime="text/csv",
+                    type="primary",
+                    use_container_width=True,
+                )
 
 
 if __name__ == "__main__":

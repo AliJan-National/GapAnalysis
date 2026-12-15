@@ -25,3 +25,6 @@ tmp/
 *.log
 *.gdb/
 COMP*.xlsx
+MetersGIS.xlsx
+WFM.csv
+data/
