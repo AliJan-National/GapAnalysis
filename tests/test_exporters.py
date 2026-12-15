@@ -45,6 +45,20 @@ def test_end_to_end_sample_excel_and_pdf_exports():
     assert "18_DMA_DMZ_Mismatches" in sheet_names
     assert len(wb["03_Master_Pivot_Data"].tables) == 1
 
+    # Validate OOXML integrity (no invalid cellIs/containsText or NaN values)
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    with zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r") as zf:
+        for name in zf.namelist():
+            if name.endswith(".xml"):
+                raw = zf.read(name)
+                ET.fromstring(raw)
+                txt = raw.decode("utf-8", errors="replace")
+                assert 'operator="containsText"' not in txt or 'type="cellIs"' not in txt
+                assert not re.search(r"<v>(?:NaN|inf|-inf|INF|-INF)</v>", txt)
+
     pdf_bytes = generate_pdf_report(
         res,
         uploaded_file_names={"GIS": ["Sample_GIS.csv"], "WMS": ["Sample_WMS.csv"], "C2M": ["Sample_C2M.csv"]},

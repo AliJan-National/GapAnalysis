@@ -1,18 +1,21 @@
-"""Multi-sheet, professionally styled Excel report generator using OpenPyXL."""
+"""Multi-sheet, professionally styled Excel report generator using streaming OpenPyXL."""
 
 from __future__ import annotations
 
 import io
+import math
+import re
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 import pandas as pd
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.chart import BarChart, Reference
-from openpyxl.formatting.rule import CellIsRule
+from openpyxl.formatting.rule import CellIsRule, FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.worksheet.table import Table, TableColumn, TableStyleInfo
 
 from src.analyzer import ReconciliationResult
 from src.pivot_engine import build_preset_pivots
@@ -39,12 +42,53 @@ THIN_BORDER = Border(
 )
 
 MAX_EXCEL_ROWS = 1_048_570
+ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _safe_sheet_name(name: str) -> str:
     invalid = set('[]:*?/\\')
     cleaned = "".join("_" if ch in invalid else ch for ch in name)
     return cleaned[:31]
+
+
+def _clean_excel_value(val: Any, force_str: bool = False) -> Any:
+    if val is None:
+        return ""
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return ""
+        if force_str:
+            return str(val)
+        return val
+    if pd.isna(val):
+        return ""
+    if force_str or isinstance(val, str):
+        s = ILLEGAL_XML_CHARS_RE.sub("", str(val))
+        return s[:32767]
+    return val
+
+
+def _styled_wo_cell(
+    ws: Any,
+    value: Any,
+    font: Optional[Font] = None,
+    fill: Optional[PatternFill] = None,
+    border: Optional[Border] = None,
+    alignment: Optional[Alignment] = None,
+    number_format: Optional[str] = None,
+) -> WriteOnlyCell:
+    cell = WriteOnlyCell(ws, value=_clean_excel_value(value))
+    if font:
+        cell.font = font
+    if fill:
+        cell.fill = fill
+    if border:
+        cell.border = border
+    if alignment:
+        cell.alignment = alignment
+    if number_format:
+        cell.number_format = number_format
+    return cell
 
 
 def _write_dataframe_sheet(
@@ -60,52 +104,80 @@ def _write_dataframe_sheet(
     ws.views.sheetView[0].showGridLines = True
 
     if df is None or df.empty:
-        ws["A1"] = sheet_name
-        ws["A1"].font = TITLE_FONT
-        ws["A3"] = empty_message
-        ws["A3"].font = SUBTITLE_FONT
         ws.column_dimensions["A"].width = 48
+        ws.append([_styled_wo_cell(ws, sheet_name, font=TITLE_FONT)])
+        ws.append([])
+        ws.append([_styled_wo_cell(ws, empty_message, font=SUBTITLE_FONT)])
         return
 
     export_df = df.iloc[:MAX_EXCEL_ROWS].copy()
-    cols = list(export_df.columns)
+    cols = [str(c) for c in export_df.columns]
+
+    # Set column widths & freeze panes BEFORE appending rows in write_only mode
+    sample_df = export_df.head(200)
+    for c_idx, col_name in enumerate(cols, start=1):
+        max_len = len(col_name)
+        for val in sample_df.iloc[:, c_idx - 1]:
+            s_val = "" if pd.isna(val) else str(val)
+            if len(s_val) > max_len:
+                max_len = len(s_val)
+        ws.column_dimensions[get_column_letter(c_idx)].width = max(12, min(max_len + 4, 42))
+
+    ws.freeze_panes = "A2"
 
     # Header row
-    for c_idx, col_name in enumerate(cols, start=1):
-        cell = ws.cell(row=1, column=c_idx, value=str(col_name))
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = THIN_BORDER
+    header_cells = [
+        _styled_wo_cell(
+            ws,
+            col_name,
+            font=HEADER_FONT,
+            fill=HEADER_FILL,
+            border=THIN_BORDER,
+            alignment=Alignment(horizontal="center", vertical="center", wrap_text=True),
+        )
+        for col_name in cols
+    ]
+    ws.append(header_cells)
     ws.row_dimensions[1].height = 24
 
-    # Body rows (fast tuple iteration)
-    id_keywords = ("serial", "hcn", "parcel", "identifier", "key")
+    # Body rows
+    id_keywords = ("serial", "hcn", "parcel", "identifier", "key", "account")
     is_id_col = [any(k in c.lower() for k in id_keywords) for c in cols]
+    lightweight_mode = len(export_df) > 20_000
 
     for r_idx, row_vals in enumerate(export_df.itertuples(index=False, name=None), start=2):
-        zebra = r_idx % 2 == 1
-        for c_idx, val in enumerate(row_vals, start=1):
-            if pd.isna(val):
-                clean_val = ""
-            elif is_id_col[c_idx - 1]:
-                clean_val = str(val)
-            else:
-                clean_val = val
-            cell = ws.cell(row=r_idx, column=c_idx, value=clean_val)
-            cell.font = BODY_FONT
-            cell.border = THIN_BORDER
-            if is_id_col[c_idx - 1]:
-                cell.number_format = "@"
-            if zebra:
-                cell.fill = ZEBRA_FILL
+        if lightweight_mode:
+            ws.append(
+                [
+                    _clean_excel_value(val, force_str=is_id_col[c_idx])
+                    for c_idx, val in enumerate(row_vals)
+                ]
+            )
+        else:
+            zebra_fill = ZEBRA_FILL if (r_idx % 2 == 1) else None
+            row_cells = []
+            for c_idx, val in enumerate(row_vals):
+                c = WriteOnlyCell(
+                    ws, value=_clean_excel_value(val, force_str=is_id_col[c_idx])
+                )
+                c.font = BODY_FONT
+                c.border = THIN_BORDER
+                if is_id_col[c_idx]:
+                    c.number_format = "@"
+                if zebra_fill:
+                    c.fill = zebra_fill
+                row_cells.append(c)
+            ws.append(row_cells)
 
     last_row = len(export_df) + 1
     last_col_letter = get_column_letter(len(cols))
 
-    ws.freeze_panes = "A2"
     if as_excel_table:
         tab = Table(displayName=table_name, ref=f"A1:{last_col_letter}{last_row}")
+        tab.tableColumns = [
+            TableColumn(id=idx_c, name=col_name)
+            for idx_c, col_name in enumerate(cols, start=1)
+        ]
         style = TableStyleInfo(
             name="TableStyleMedium2",
             showFirstColumn=False,
@@ -118,7 +190,7 @@ def _write_dataframe_sheet(
     else:
         ws.auto_filter.ref = f"A1:{last_col_letter}{last_row}"
 
-    # Conditional formatting for status columns
+    # Valid OOXML Conditional Formatting (CellIsRule for exact match, FormulaRule for substring)
     if status_highlight_cols:
         for c_idx, col_name in enumerate(cols, start=1):
             if col_name in status_highlight_cols:
@@ -134,41 +206,38 @@ def _write_dataframe_sheet(
                 )
                 ws.conditional_formatting.add(
                     rng,
-                    CellIsRule(operator="containsText", formula=['"Mismatch"'], fill=RED_FILL),
+                    FormulaRule(
+                        formula=[f'ISNUMBER(SEARCH("Mismatch",{col_letter}2))'],
+                        fill=RED_FILL,
+                    ),
                 )
                 ws.conditional_formatting.add(
                     rng,
-                    CellIsRule(operator="containsText", formula=['"Missing"'], fill=RED_FILL),
+                    FormulaRule(
+                        formula=[f'ISNUMBER(SEARCH("Missing",{col_letter}2))'],
+                        fill=RED_FILL,
+                    ),
                 )
                 ws.conditional_formatting.add(
                     rng,
                     CellIsRule(operator="equal", formula=['"Multiple Issues"'], fill=AMBER_FILL),
                 )
 
-    # Auto-fit widths (sample top 200 rows for speed)
-    sample_df = export_df.head(200)
-    for c_idx, col_name in enumerate(cols, start=1):
-        max_len = len(str(col_name))
-        for val in sample_df.iloc[:, c_idx - 1]:
-            s_val = "" if pd.isna(val) else str(val)
-            if len(s_val) > max_len:
-                max_len = len(s_val)
-        ws.column_dimensions[get_column_letter(c_idx)].width = max(12, min(max_len + 4, 42))
-
 
 def _build_executive_summary_sheet(
     wb: Workbook, result: ReconciliationResult, generated_at: str
 ) -> None:
-    ws = wb.active
-    ws.title = _safe_sheet_name("01_Executive_Summary")
+    ws = wb.create_sheet(title=_safe_sheet_name("01_Executive_Summary"))
     ws.views.sheetView[0].showGridLines = True
+    ws.column_dimensions["A"].width = 42
+    ws.column_dimensions["B"].width = 16
+    ws.column_dimensions["C"].width = 24
+    ws.freeze_panes = "A6"
 
-    ws["A1"] = "Water Meter GIS - WMS - C2M Reconciliation Report"
-    ws["A1"].font = TITLE_FONT
-    ws["A2"] = f"Generated: {generated_at} | Active Systems: {', '.join(result.active_systems)}"
-    ws["A2"].font = SUBTITLE_FONT
-    ws["A3"] = result.spatial_note
-    ws["A3"].font = SUBTITLE_FONT
+    ws.append([_styled_wo_cell(ws, "Water Meter GIS - WMS - C2M Reconciliation Report", font=TITLE_FONT)])
+    ws.append([_styled_wo_cell(ws, f"Generated: {generated_at} | Active Systems: {', '.join(result.active_systems)}", font=SUBTITLE_FONT)])
+    ws.append([_styled_wo_cell(ws, result.spatial_note, font=SUBTITLE_FONT)])
+    ws.append([])
 
     k = result.kpis
     total_unique = max(1, k["total_unique_meters"])
@@ -196,46 +265,44 @@ def _build_executive_summary_sheet(
         ("Spatial Discrepancy Rows", k["spatial_discrepancy_rows"], "-"),
     ]
 
-    headers = ["Metric", "Count", "Share of Unique Meters"]
-    for c_idx, h in enumerate(headers, start=1):
-        cell = ws.cell(row=5, column=c_idx, value=h)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = THIN_BORDER
+    # Row 5: Header
+    ws.append(
+        [
+            _styled_wo_cell(ws, h, font=HEADER_FONT, fill=HEADER_FILL, border=THIN_BORDER, alignment=Alignment(horizontal="center", vertical="center"))
+            for h in ["Metric", "Count", "Share of Unique Meters"]
+        ]
+    )
 
-    for r_offset, (metric, count, pct) in enumerate(rows, start=6):
-        c1 = ws.cell(row=r_offset, column=1, value=metric)
-        c2 = ws.cell(row=r_offset, column=2, value=int(count))
-        c3 = ws.cell(row=r_offset, column=3, value=pct)
-        c1.font = BOLD_FONT if "Unique" in metric or "Matched" in metric else BODY_FONT
-        c2.font = BODY_FONT
-        c2.number_format = "#,##0"
-        c3.font = BODY_FONT
-        c3.alignment = Alignment(horizontal="right")
-        for cell in (c1, c2, c3):
-            cell.border = THIN_BORDER
-            if r_offset % 2 == 1:
-                cell.fill = ZEBRA_FILL
+    for idx_r, (metric, count, pct) in enumerate(rows, start=6):
+        z_fill = ZEBRA_FILL if (idx_r % 2 == 1) else None
+        f_col1 = BOLD_FONT if ("Unique" in metric or "Matched" in metric) else BODY_FONT
+        ws.append(
+            [
+                _styled_wo_cell(ws, metric, font=f_col1, fill=z_fill, border=THIN_BORDER),
+                _styled_wo_cell(ws, int(count), font=BODY_FONT, fill=z_fill, border=THIN_BORDER, number_format="#,##0"),
+                _styled_wo_cell(ws, pct, font=BODY_FONT, fill=z_fill, border=THIN_BORDER, alignment=Alignment(horizontal="right")),
+            ]
+        )
 
-    # Add Status Breakdown table starting at row 23
-    start_row = 23
-    ws.cell(row=start_row - 1, column=1, value="Overall Reconciliation Status Breakdown").font = SECTION_FONT
-    for c_idx, h in enumerate(["Overall_Status", "Unique_Meters"], start=1):
-        cell = ws.cell(row=start_row, column=c_idx, value=h)
-        cell.fill = SUBHEADER_FILL
-        cell.font = HEADER_FONT
-        cell.border = THIN_BORDER
+    # Blank row + Section header + Status table
+    ws.append([])
+    ws.append([_styled_wo_cell(ws, "Overall Reconciliation Status Breakdown", font=SECTION_FONT)])
+    status_header_row = 6 + len(rows) + 2  # row 28
+    ws.append(
+        [
+            _styled_wo_cell(ws, h, font=HEADER_FONT, fill=SUBHEADER_FILL, border=THIN_BORDER)
+            for h in ["Overall_Status", "Unique_Meters"]
+        ]
+    )
 
     sb = result.status_breakdown
-    for i, (_, r) in enumerate(sb.iterrows(), start=start_row + 1):
-        c1 = ws.cell(row=i, column=1, value=str(r["Overall_Status"]))
-        c2 = ws.cell(row=i, column=2, value=int(r["Unique_Meters"]))
-        c1.font = BODY_FONT
-        c2.font = BODY_FONT
-        c2.number_format = "#,##0"
-        c1.border = THIN_BORDER
-        c2.border = THIN_BORDER
+    for _, r in sb.iterrows():
+        ws.append(
+            [
+                _styled_wo_cell(ws, str(r["Overall_Status"]), font=BODY_FONT, border=THIN_BORDER),
+                _styled_wo_cell(ws, int(r["Unique_Meters"]), font=BODY_FONT, border=THIN_BORDER, number_format="#,##0"),
+            ]
+        )
 
     if not sb.empty:
         chart = BarChart()
@@ -243,19 +310,14 @@ def _build_executive_summary_sheet(
         chart.style = 10
         chart.title = "Unique Meters by Overall Reconciliation Status"
         chart.y_axis.title = "Meter Count"
-        data_ref = Reference(ws, min_col=2, min_row=start_row, max_row=start_row + len(sb))
-        cats_ref = Reference(ws, min_col=1, min_row=start_row + 1, max_row=start_row + len(sb))
+        data_ref = Reference(ws, min_col=2, min_row=status_header_row, max_row=status_header_row + len(sb))
+        cats_ref = Reference(ws, min_col=1, min_row=status_header_row + 1, max_row=status_header_row + len(sb))
         chart.add_data(data_ref, titles_from_data=True)
         chart.set_categories(cats_ref)
         chart.legend = None
         chart.width = 18
         chart.height = 11
         ws.add_chart(chart, "E5")
-
-    ws.column_dimensions["A"].width = 40
-    ws.column_dimensions["B"].width = 16
-    ws.column_dimensions["C"].width = 24
-    ws.freeze_panes = "A6"
 
 
 def _build_pivot_sheet(
@@ -265,55 +327,50 @@ def _build_pivot_sheet(
 ) -> None:
     ws = wb.create_sheet(title=_safe_sheet_name("02_Pivot_Analysis"))
     ws.views.sheetView[0].showGridLines = True
-    ws["A1"] = "Pre-Built & Custom Pivot Summary Tables"
-    ws["A1"].font = TITLE_FONT
 
     presets = build_preset_pivots(result)
     if custom_pivot is not None and not custom_pivot.empty:
         presets = {"Custom_User_Pivot": custom_pivot, **presets}
 
-    curr_row = 3
+    max_cols = max((len(p.columns) for p in presets.values() if not p.empty), default=4)
+    for c_idx in range(1, max_cols + 1):
+        ws.column_dimensions[get_column_letter(c_idx)].width = 24 if c_idx == 1 else 18
+
+    ws.append([_styled_wo_cell(ws, "Pre-Built & Custom Pivot Summary Tables", font=TITLE_FONT)])
+    ws.append([])
+
     for title, p_df in presets.items():
         if p_df.empty:
             continue
-        ws.cell(row=curr_row, column=1, value=title.replace("_", " ")).font = SECTION_FONT
-        curr_row += 1
-        cols = list(p_df.columns)
-        for c_idx, col_name in enumerate(cols, start=1):
-            cell = ws.cell(row=curr_row, column=c_idx, value=str(col_name))
-            cell.fill = HEADER_FILL
-            cell.font = HEADER_FONT
-            cell.border = THIN_BORDER
-        curr_row += 1
+        ws.append([_styled_wo_cell(ws, title.replace("_", " "), font=SECTION_FONT)])
+        ws.append(
+            [
+                _styled_wo_cell(ws, str(col_name), font=HEADER_FONT, fill=HEADER_FILL, border=THIN_BORDER)
+                for col_name in p_df.columns
+            ]
+        )
         for row_vals in p_df.itertuples(index=False, name=None):
-            for c_idx, val in enumerate(row_vals, start=1):
-                cell = ws.cell(row=curr_row, column=c_idx, value=val)
-                cell.font = BODY_FONT
-                cell.border = THIN_BORDER
-            curr_row += 1
-        curr_row += 2
-
-    for col in ws.columns:
-        col_letter = get_column_letter(col[0].column)
-        max_len = max((len(str(cell.value or "")) for cell in col[:100]), default=12)
-        ws.column_dimensions[col_letter].width = max(14, min(max_len + 4, 38))
+            ws.append(
+                [
+                    _styled_wo_cell(ws, val, font=BODY_FONT, border=THIN_BORDER)
+                    for val in row_vals
+                ]
+            )
+        ws.append([])
+        ws.append([])
 
 
 def generate_excel_report(
     result: ReconciliationResult,
     custom_pivot: Optional[pd.DataFrame] = None,
 ) -> bytes:
-    """Build the complete multi-sheet Excel workbook and return raw bytes."""
-    wb = Workbook()
+    """Build the complete multi-sheet Excel workbook via streaming write_only mode."""
+    wb = Workbook(write_only=True)
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1. Executive Summary + Chart
     _build_executive_summary_sheet(wb, result, generated_at)
-
-    # 2. Pivot Analysis
     _build_pivot_sheet(wb, result, custom_pivot)
 
-    # 3. Master Pivot Data (Excel ListObject Table)
     pivot_cols = [
         c
         for c in [
@@ -345,7 +402,6 @@ def generate_excel_report(
         table_name="MasterPivotDataTbl",
     )
 
-    # 4. Master Reconciliation
     master_export_cols = [
         c
         for c in result.master_df.columns
@@ -367,7 +423,6 @@ def generate_excel_report(
         status_highlight_cols={"Overall_Status", "Serial_Status", "HCN_Status", "Parcel_Status", "DMA_Status"},
     )
 
-    # 5-10. Pairwise Directed Gaps
     gap_sheets = [
         ("05_GIS_Not_In_C2M", "GIS_Not_In_C2M"),
         ("06_C2M_Not_In_GIS", "C2M_Not_In_GIS"),
@@ -416,15 +471,12 @@ def generate_excel_report(
                 empty_message=f"0 records found for {gap_key}.",
             )
 
-    # 11. HCN Mismatches
     _write_dataframe_sheet(
         wb,
         "11_HCN_Mismatches",
         result.hcn_mismatches[compact_cols] if not result.hcn_mismatches.empty else result.hcn_mismatches,
         empty_message="0 genuine HCN mismatches found.",
     )
-
-    # 12. Parcel ID Mismatches
     _write_dataframe_sheet(
         wb,
         "12_Parcel_Mismatches",
@@ -432,7 +484,6 @@ def generate_excel_report(
         empty_message="0 genuine Parcel ID mismatches found.",
     )
 
-    # 13. Duplicates (+ Cardinality Conflicts)
     dup_combined = result.duplicates_df
     if not result.cardinality_conflicts_df.empty:
         card_renamed = result.cardinality_conflicts_df.rename(
@@ -449,40 +500,30 @@ def generate_excel_report(
         dup_combined,
         empty_message="0 duplicate identifiers or cardinality conflicts found.",
     )
-
-    # 14. Data Quality Issues (Blank Serials / Missing Attributes)
     _write_dataframe_sheet(
         wb,
         "14_Data_Quality_Issues",
         result.data_quality_df,
         empty_message="0 blank Serial Numbers or missing required attributes found.",
     )
-
-    # 15. Spatial Discrepancies
     _write_dataframe_sheet(
         wb,
         "15_Spatial_Discrepancies",
         result.spatial_discrepancies_df,
         empty_message=result.spatial_note,
     )
-
-    # 16. Multiple Issues
     _write_dataframe_sheet(
         wb,
         "16_Multiple_Issues",
         result.multiple_issues_df[compact_cols] if not result.multiple_issues_df.empty else result.multiple_issues_df,
         empty_message="0 meters have multiple simultaneous issues.",
     )
-
-    # 17. Serial Mismatches (Meter Replacements matched via HCN+Parcel / Account Chain)
     _write_dataframe_sheet(
         wb,
         "17_Serial_Mismatches",
         result.serial_mismatches[compact_cols] if not result.serial_mismatches.empty else result.serial_mismatches,
         empty_message="0 secondary-matched Serial Number mismatches found.",
     )
-
-    # 18. DMA / DMZ Mismatches
     _write_dataframe_sheet(
         wb,
         "18_DMA_DMZ_Mismatches",
