@@ -400,11 +400,30 @@ def inspect_uploaded_file(
 
 
 def _extract_spatial_coordinates(
-    gdf: gpd.GeoDataFrame,
+    gdf: gpd.GeoDataFrame | pd.DataFrame,
     source_crs: Optional[str],
     target_utm_crs: str = DEFAULT_CRS,
 ) -> pd.DataFrame:
     """Extract raw X/Y, UTM37N X/Y, WGS84 Lon/Lat, and geometry validity flags."""
+    has_geom = isinstance(gdf, gpd.GeoDataFrame) and (gdf.geometry is not None)
+    if not has_geom:
+        df = pd.DataFrame(gdf.copy())
+        for col in df.columns:
+            df[col] = df[col].map(lambda v: "" if pd.isna(v) else str(v))
+        n = len(df)
+        df["_has_geometry_col"] = False
+        df["_geom_missing"] = False
+        df["_geom_invalid"] = False
+        df["_x_raw"] = float("nan")
+        df["_y_raw"] = float("nan")
+        df["_x_utm37n"] = float("nan")
+        df["_y_utm37n"] = float("nan")
+        df["_lon"] = float("nan")
+        df["_lat"] = float("nan")
+        df["_source_crs"] = source_crs or ""
+        df["_source_row"] = range(1, n + 1)
+        return df
+
     df = pd.DataFrame(gdf.drop(columns=[gdf.geometry.name], errors="ignore"))
     # Preserve every attribute column as clean string while keeping empty/null distinct
     for col in df.columns:
